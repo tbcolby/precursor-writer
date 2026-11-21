@@ -1,0 +1,1002 @@
+//! The Writer state machine: keys in, screens and effects out.
+//!
+//! Commands are on F-keys (the device has no Escape key): **F1** opens the
+//! menu for the current screen, **F2** toggles preview, **F3** saves, **F4**
+//! goes back. On list and dialog screens Backspace also goes back; on text
+//! screens it deletes. Storage goes through [`Kv`], so every flow here is
+//! tested on the host with [`crate::library::MemKv`].
+
+use precursor_appkit_core::keys::Key;
+
+use crate::buffer::TextBuffer;
+use crate::library::{self as lib, Config, Kv, LibError};
+use crate::markdown::{preview, LineKind, PreviewLine};
+use crate::text::{is_typable, untypable_over_usb};
+use crate::wrap;
+
+/// Journal search results kept.
+pub const SEARCH_LIMIT: usize = 50;
+/// Cells reserved for line numbers when they're shown.
+pub const GUTTER: usize = 5;
+/// Longest rename / search input.
+const MAX_FIELD: usize = 40;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenId {
+    Home,
+    Docs,
+    Editor,
+    Preview,
+    Journal,
+    Search,
+    Typewriter,
+    Summary,
+    Settings,
+    Help,
+    Rename,
+    Export,
+    Exporting,
+}
+
+/// Something the shell must do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Effect {
+    None,
+    /// Hand focus back to the system.
+    Leave,
+    /// Serve this text over TCP to a client that sends the one-time code.
+    /// The shell answers with [`Writer::export_started`] / [`Writer::export_finished`].
+    StartTcpExport(String),
+    CancelExport,
+    /// Type this text as a USB keyboard; answer with [`Writer::export_finished`].
+    UsbType(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuAction {
+    Help,
+    Save,
+    Preview,
+    Export,
+    Rename,
+    DeleteCurrent,
+    NewDoc,
+    OpenDoc,
+    DeleteSelected,
+    PrevDay,
+    NextDay,
+    Today,
+    Search,
+    Done,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Menu {
+    items: Vec<(&'static str, MenuAction)>,
+    pub selected: usize,
+}
+
+impl Menu {
+    pub fn labels(&self) -> Vec<&'static str> { self.items.iter().map(|(l, _)| *l).collect() }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ConfirmKind {
+    DeleteDoc(String),
+    DiscardDraft,
+    /// y saves, n discards, F4 cancels.
+    LeaveEditor,
+    UsbAnyway,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Confirm {
+    pub text: String,
+    pub hint: &'static str,
+    kind: ConfirmKind,
+}
+
+/// One visual row of an editing screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowView {
+    pub text: String,
+    /// 1-based line number on the first row of each line, when enabled.
+    pub line_no: Option<usize>,
+    /// Cursor cell on this row, if the cursor is here.
+    pub cursor: Option<usize>,
+    pub kind: LineKind,
+}
+
+pub struct Writer<K: Kv> {
+    kv: K,
+    screen: ScreenId,
+    help_return: ScreenId,
+    preview_return: ScreenId,
+    config: Config,
+    /// Settings couldn't be read; don't overwrite them.
+    config_locked: bool,
+    home_sel: usize,
+    docs: Vec<String>,
+    docs_sel: usize,
+    settings_sel: usize,
+    editor: TextBuffer,
+    doc_name: String,
+    journal: TextBuffer,
+    journal_date: String,
+    query: String,
+    results: Vec<(String, String)>,
+    results_sel: usize,
+    searched: bool,
+    typewriter: TextBuffer,
+    rename: String,
+    export_sel: usize,
+    export_code: Option<String>,
+    menu: Option<Menu>,
+    confirm: Option<Confirm>,
+    status: String,
+    today: Option<String>,
+    cols: usize,
+    rows: usize,
+    top: usize,
+    preview_top: usize,
+}
+
+pub const HOME_ITEMS: [&str; 5] = ["Documents", "Journal", "Typewriter", "Settings", "Help"];
+pub const EXPORT_ITEMS: [&str; 2] = ["TCP (one-time code)", "USB keyboard (autotype)"];
+
+impl<K: Kv> Writer<K> {
+    pub fn new(mut kv: K) -> Self {
+        let (config, config_locked, status) = match lib::load_config(&mut kv) {
+            Ok(c) => (c, false, String::new()),
+            Err(e) => (Config::default(), true, format!("Settings: {}", e.message())),
+        };
+        Self {
+            kv,
+            screen: ScreenId::Home,
+            help_return: ScreenId::Home,
+            preview_return: ScreenId::Editor,
+            home_sel: (config.default_mode as usize).min(2),
+            config,
+            config_locked,
+            docs: Vec::new(),
+            docs_sel: 0,
+            settings_sel: 0,
+            editor: TextBuffer::new(),
+            doc_name: String::new(),
+            journal: TextBuffer::new(),
+            journal_date: String::new(),
+            query: String::new(),
+            results: Vec::new(),
+            results_sel: 0,
+            searched: false,
+            typewriter: TextBuffer::new(),
+            rename: String::new(),
+            export_sel: 0,
+            export_code: None,
+            menu: None,
+            confirm: None,
+            status,
+            today: None,
+            cols: 40,
+            rows: 12,
+            top: 0,
+            preview_top: 0,
+        }
+    }
+
+    pub fn kv(&mut self) -> &mut K { &mut self.kv }
+
+    // ---------------------------------------------------------------- view
+
+    pub fn screen(&self) -> ScreenId { self.screen }
+
+    pub fn menu(&self) -> Option<&Menu> { self.menu.as_ref() }
+
+    pub fn confirm(&self) -> Option<&Confirm> { self.confirm.as_ref() }
+
+    pub fn status(&self) -> &str { &self.status }
+
+    pub fn config(&self) -> Config { self.config }
+
+    pub fn home_selected(&self) -> usize { self.home_sel }
+
+    pub fn docs(&self) -> &[String] { &self.docs }
+
+    pub fn docs_selected(&self) -> usize { self.docs_sel }
+
+    pub fn doc_name(&self) -> &str { &self.doc_name }
+
+    pub fn journal_date(&self) -> &str { &self.journal_date }
+
+    pub fn query(&self) -> &str { &self.query }
+
+    pub fn results(&self) -> &[(String, String)] { &self.results }
+
+    pub fn results_selected(&self) -> usize { self.results_sel }
+
+    pub fn rename_input(&self) -> &str { &self.rename }
+
+    pub fn export_selected(&self) -> usize { self.export_sel }
+
+    pub fn export_code(&self) -> Option<&str> { self.export_code.as_deref() }
+
+    pub fn settings_selected(&self) -> usize { self.settings_sel }
+
+    pub fn settings_rows(&self) -> Vec<String> {
+        let mode = ["Documents", "Journal", "Typewriter"][(self.config.default_mode as usize).min(2)];
+        vec![
+            format!("Autosave on leave: {}", if self.config.autosave { "on" } else { "off" }),
+            format!("Line numbers: {}", if self.config.show_line_numbers { "on" } else { "off" }),
+            format!("Start on: {mode}"),
+        ]
+    }
+
+    /// The buffer shown on the current editing (or preview) screen.
+    pub fn buffer(&self) -> &TextBuffer {
+        match self.screen {
+            ScreenId::Journal | ScreenId::Search => &self.journal,
+            ScreenId::Typewriter | ScreenId::Summary => &self.typewriter,
+            ScreenId::Preview if self.preview_return == ScreenId::Journal => &self.journal,
+            _ => &self.editor,
+        }
+    }
+
+    /// Words, characters, lines of the typewriter session.
+    pub fn summary(&self) -> (usize, usize, usize) {
+        (self.typewriter.word_count(), self.typewriter.char_count(), self.typewriter.line_count())
+    }
+
+    fn wrap_width(&self) -> usize {
+        let gutter = if self.config.show_line_numbers && self.screen != ScreenId::Typewriter { GUTTER } else { 0 };
+        self.cols.saturating_sub(gutter).max(4)
+    }
+
+    /// Visible rows of the current editing screen.
+    pub fn edit_rows(&self) -> Vec<RowView> {
+        let buf = self.buffer();
+        let rows = wrap::layout(buf.lines(), self.wrap_width());
+        let (crow, ccell) = wrap::cursor_position(&rows, buf.lines(), buf.cursor());
+        let numbers = self.config.show_line_numbers && self.screen != ScreenId::Typewriter;
+        rows.iter()
+            .enumerate()
+            .skip(self.top)
+            .take(self.rows)
+            .map(|(i, r)| {
+                let line = &buf.lines()[r.line];
+                RowView {
+                    text: line[r.start..r.end].to_string(),
+                    line_no: (numbers && r.start == 0).then_some(r.line + 1),
+                    cursor: (i == crow).then_some(ccell),
+                    kind: LineKind::classify(line),
+                }
+            })
+            .collect()
+    }
+
+    /// Preview lines from the current scroll position.
+    pub fn preview_lines(&self) -> Vec<PreviewLine> {
+        preview(&self.buffer().text()).into_iter().skip(self.preview_top).collect()
+    }
+
+    pub fn preview_top(&self) -> usize { self.preview_top }
+
+    pub fn help_text(&self) -> &'static str { help(self.help_return) }
+
+    // ------------------------------------------------------------- inputs
+
+    /// Today's date (`YYYY-MM-DD`), or `None` if the clock isn't set.
+    pub fn set_today(&mut self, today: Option<String>) { self.today = today; }
+
+    /// Editing area size in monospace cells and rows.
+    pub fn set_geometry(&mut self, cols: usize, rows: usize) {
+        self.cols = cols.max(4);
+        self.rows = rows.max(1);
+        self.ensure_visible();
+    }
+
+    pub fn on_key(&mut self, key: Key) -> Effect {
+        self.status.clear();
+        let effect = if self.confirm.is_some() {
+            self.confirm_key(key)
+        } else if self.menu.is_some() {
+            self.menu_key(key)
+        } else {
+            match self.screen {
+                ScreenId::Home => self.home_key(key),
+                ScreenId::Docs => self.docs_key(key),
+                ScreenId::Editor => self.editor_key(key),
+                ScreenId::Preview => self.preview_key(key),
+                ScreenId::Journal => self.journal_key(key),
+                ScreenId::Search => self.search_key(key),
+                ScreenId::Typewriter => self.typewriter_key(key),
+                ScreenId::Summary => self.summary_key(key),
+                ScreenId::Settings => self.settings_key(key),
+                ScreenId::Help => {
+                    if matches!(key, Key::Enter | Key::Backspace | Key::F(1) | Key::F(4)) {
+                        self.screen = self.help_return;
+                    }
+                    Effect::None
+                }
+                ScreenId::Rename => self.rename_key(key),
+                ScreenId::Export => self.export_key(key),
+                ScreenId::Exporting => {
+                    if key.is_back() {
+                        self.screen = ScreenId::Editor;
+                        self.export_code = None;
+                        self.status = "Export cancelled".into();
+                        Effect::CancelExport
+                    } else {
+                        Effect::None
+                    }
+                }
+            }
+        };
+        self.ensure_visible();
+        effect
+    }
+
+    /// Focus lost: autosave edits (if enabled) and always keep the typewriter draft.
+    pub fn on_background(&mut self) {
+        if self.config.autosave {
+            if self.editor.modified && !self.doc_name.is_empty() {
+                self.save_doc();
+            }
+            if self.journal.modified && !self.journal_date.is_empty() {
+                self.save_journal();
+            }
+        }
+        self.save_draft();
+    }
+
+    /// The set of open PDDB bases changed: drop anything that may have come
+    /// from a basis that just closed, unless it has unsaved edits.
+    pub fn reload(&mut self) {
+        match lib::load_config(&mut self.kv) {
+            Ok(c) => {
+                self.config = c;
+                self.config_locked = false;
+            }
+            Err(e) => {
+                self.config_locked = true;
+                self.status = format!("Settings: {}", e.message());
+            }
+        }
+        self.refresh_docs();
+        let editing_doc = matches!(
+            self.screen,
+            ScreenId::Editor | ScreenId::Rename | ScreenId::Export
+        ) || (self.screen == ScreenId::Preview && self.preview_return == ScreenId::Editor);
+        if editing_doc {
+            if self.editor.modified {
+                self.status = "Storage changed; F3 saves to the open basis".into();
+            } else if self.docs.contains(&self.doc_name) {
+                let name = self.doc_name.clone();
+                self.open_doc(&name);
+            } else {
+                self.screen = ScreenId::Docs;
+            }
+        }
+        if !self.journal.modified && !self.journal_date.is_empty() {
+            self.journal = match lib::load_entry(&mut self.kv, &self.journal_date) {
+                Ok(t) => TextBuffer::from_text(&t.unwrap_or_default()),
+                Err(_) => TextBuffer::new(),
+            };
+        }
+        if !self.typewriter.modified && matches!(self.screen, ScreenId::Typewriter | ScreenId::Summary) {
+            self.typewriter = TextBuffer::from_text(&lib::load_draft(&mut self.kv).ok().flatten().unwrap_or_default());
+        }
+    }
+
+    pub fn export_started(&mut self, code: String) {
+        if self.screen == ScreenId::Exporting {
+            self.export_code = Some(code);
+        }
+    }
+
+    pub fn export_finished(&mut self, result: Result<usize, String>) {
+        if self.screen == ScreenId::Exporting {
+            self.screen = ScreenId::Editor;
+        }
+        self.export_code = None;
+        self.status = match result {
+            Ok(n) => format!("Exported {n} bytes"),
+            Err(e) => format!("Export failed: {e}"),
+        };
+    }
+
+    // ----------------------------------------------------------- helpers
+
+    fn ensure_visible(&mut self) {
+        if !matches!(self.screen, ScreenId::Editor | ScreenId::Journal | ScreenId::Typewriter) {
+            return;
+        }
+        let buf = self.buffer();
+        let rows = wrap::layout(buf.lines(), self.wrap_width());
+        let (crow, _) = wrap::cursor_position(&rows, buf.lines(), buf.cursor());
+        self.top = wrap::scroll_to(self.top.min(rows.len().saturating_sub(1)), crow, self.rows);
+    }
+
+    fn open_menu(&mut self, items: Vec<(&'static str, MenuAction)>) { self.menu = Some(Menu { items, selected: 0 }); }
+
+    fn show_help(&mut self) {
+        self.help_return = self.screen;
+        self.screen = ScreenId::Help;
+    }
+
+    fn set_screen(&mut self, s: ScreenId) {
+        self.screen = s;
+        self.top = 0;
+    }
+
+    fn refresh_docs(&mut self) {
+        match lib::list_docs(&mut self.kv) {
+            Ok(d) => self.docs = d,
+            Err(e) => {
+                self.docs.clear();
+                self.status = e.message();
+            }
+        }
+        self.docs_sel = self.docs_sel.min(self.docs.len().saturating_sub(1));
+    }
+
+    fn report(&mut self, r: Result<(), LibError>, ok: &str) -> bool {
+        match r {
+            Ok(()) => {
+                if !ok.is_empty() {
+                    self.status = ok.into();
+                }
+                true
+            }
+            Err(e) => {
+                self.status = format!("Not saved: {}", e.message());
+                false
+            }
+        }
+    }
+
+    fn save_doc(&mut self) -> bool {
+        let r = lib::save_doc(&mut self.kv, &self.doc_name, &self.editor.text());
+        let ok = self.report(r, "Saved");
+        if ok {
+            self.editor.modified = false;
+        }
+        ok
+    }
+
+    fn save_journal(&mut self) -> bool {
+        let r = lib::save_entry(&mut self.kv, &self.journal_date, &self.journal.text());
+        let ok = self.report(r, "Saved");
+        if ok {
+            self.journal.modified = false;
+        }
+        ok
+    }
+
+    fn save_draft(&mut self) {
+        if self.typewriter.modified {
+            let r = lib::save_draft(&mut self.kv, &self.typewriter.text());
+            if self.report(r, "") {
+                self.typewriter.modified = false;
+            }
+        }
+    }
+
+    fn save_config(&mut self) {
+        if self.config_locked {
+            self.status = "Settings unreadable; change not saved".into();
+            return;
+        }
+        let r = lib::save_config(&mut self.kv, &self.config);
+        self.report(r, "");
+    }
+
+    fn new_doc(&mut self) {
+        self.refresh_docs();
+        self.doc_name = lib::next_name(&self.docs, "Untitled");
+        self.editor = TextBuffer::new();
+        self.set_screen(ScreenId::Editor);
+    }
+
+    fn open_doc(&mut self, name: &str) {
+        match lib::load_doc(&mut self.kv, name) {
+            Ok(text) => {
+                self.editor = TextBuffer::from_text(&text.unwrap_or_default());
+                self.doc_name = name.to_string();
+                self.set_screen(ScreenId::Editor);
+            }
+            Err(e) => self.status = e.message(),
+        }
+    }
+
+    fn open_journal(&mut self, date: &str) -> bool {
+        match lib::load_entry(&mut self.kv, date) {
+            Ok(text) => {
+                self.journal = TextBuffer::from_text(&text.unwrap_or_default());
+                self.journal_date = date.to_string();
+                self.set_screen(ScreenId::Journal);
+                true
+            }
+            Err(e) => {
+                self.status = e.message();
+                false
+            }
+        }
+    }
+
+    /// Save the journal if needed, then go to `date`.
+    fn journal_goto(&mut self, date: String) {
+        if self.journal.modified && !self.save_journal() {
+            return;
+        }
+        self.open_journal(&date);
+    }
+
+    fn edit_key(&mut self, key: Key) {
+        let width = self.wrap_width();
+        let buf = match self.screen {
+            ScreenId::Journal => &mut self.journal,
+            _ => &mut self.editor,
+        };
+        match key {
+            Key::Up => wrap::move_vertical(buf, width, -1),
+            Key::Down => wrap::move_vertical(buf, width, 1),
+            Key::Left => buf.move_left(),
+            Key::Right => buf.move_right(),
+            Key::Enter => buf.newline(),
+            Key::Backspace => buf.delete_back(),
+            Key::Char(c) if is_typable(c) => buf.insert_char(c),
+            _ => {}
+        }
+    }
+
+    // ---------------------------------------------------------- screens
+
+    fn home_key(&mut self, key: Key) -> Effect {
+        match key {
+            Key::Up => self.home_sel = self.home_sel.saturating_sub(1),
+            Key::Down => self.home_sel = (self.home_sel + 1).min(HOME_ITEMS.len() - 1),
+            Key::Enter => match self.home_sel {
+                0 => {
+                    self.refresh_docs();
+                    self.set_screen(ScreenId::Docs);
+                }
+                1 => match self.today.clone() {
+                    Some(d) => {
+                        self.open_journal(&d);
+                    }
+                    None => self.status = "Clock not set: set the time before using the journal".into(),
+                },
+                2 => {
+                    if self.typewriter.is_blank() && !self.typewriter.modified {
+                        match lib::load_draft(&mut self.kv) {
+                            Ok(Some(t)) => {
+                                self.typewriter = TextBuffer::from_text(&t);
+                                self.typewriter.set_cursor(usize::MAX, usize::MAX);
+                                self.status = "Resumed your draft".into();
+                            }
+                            Ok(None) => self.typewriter = TextBuffer::new(),
+                            Err(e) => {
+                                self.status = format!("Draft: {}", e.message());
+                                return Effect::None;
+                            }
+                        }
+                    }
+                    self.set_screen(ScreenId::Typewriter);
+                }
+                3 => self.set_screen(ScreenId::Settings),
+                _ => self.show_help(),
+            },
+            Key::F(1) => self.open_menu(vec![("Help", MenuAction::Help)]),
+            k if k.is_back() => return Effect::Leave,
+            _ => {}
+        }
+        Effect::None
+    }
+
+    fn docs_key(&mut self, key: Key) -> Effect {
+        let n = self.docs.len();
+        match key {
+            Key::Up => self.docs_sel = self.docs_sel.saturating_sub(1),
+            Key::Down => self.docs_sel = (self.docs_sel + 1).min(n.saturating_sub(1)),
+            Key::Enter if n > 0 => {
+                let name = self.docs[self.docs_sel].clone();
+                self.open_doc(&name);
+            }
+            Key::Char('n') => self.new_doc(),
+            Key::Char('d') if n > 0 => self.ask_delete(self.docs[self.docs_sel].clone()),
+            Key::F(1) => self.open_menu(vec![
+                ("Open", MenuAction::OpenDoc),
+                ("New document", MenuAction::NewDoc),
+                ("Delete selected", MenuAction::DeleteSelected),
+                ("Help", MenuAction::Help),
+            ]),
+            k if k.is_back() => self.set_screen(ScreenId::Home),
+            _ => {}
+        }
+        Effect::None
+    }
+
+    fn ask_delete(&mut self, name: String) {
+        self.confirm = Some(Confirm {
+            text: format!("Delete \"{name}\"? This can't be undone."),
+            hint: "y delete   n / F4 keep",
+            kind: ConfirmKind::DeleteDoc(name),
+        });
+    }
+
+    fn editor_key(&mut self, key: Key) -> Effect {
+        match key {
+            Key::F(1) => self.open_menu(vec![
+                ("Save", MenuAction::Save),
+                ("Preview", MenuAction::Preview),
+                ("Export", MenuAction::Export),
+                ("Rename", MenuAction::Rename),
+                ("Delete document", MenuAction::DeleteCurrent),
+                ("New document", MenuAction::NewDoc),
+                ("Help", MenuAction::Help),
+            ]),
+            Key::F(2) => self.enter_preview(),
+            Key::F(3) => {
+                self.save_doc();
+            }
+            Key::F(4) => self.leave_editor(),
+            k => self.edit_key(k),
+        }
+        Effect::None
+    }
+
+    fn leave_editor(&mut self) {
+        if self.editor.modified {
+            self.confirm = Some(Confirm {
+                text: format!("Save changes to \"{}\"?", self.doc_name),
+                hint: "y save   n discard   F4 cancel",
+                kind: ConfirmKind::LeaveEditor,
+            });
+        } else {
+            self.refresh_docs();
+            self.set_screen(ScreenId::Docs);
+        }
+    }
+
+    fn enter_preview(&mut self) {
+        self.preview_return = self.screen;
+        self.preview_top = 0;
+        self.screen = ScreenId::Preview;
+    }
+
+    fn preview_key(&mut self, key: Key) -> Effect {
+        let len = preview(&self.buffer().text()).len();
+        match key {
+            Key::Up => self.preview_top = self.preview_top.saturating_sub(1),
+            Key::Down => self.preview_top = (self.preview_top + 1).min(len.saturating_sub(1)),
+            Key::Left => self.preview_top = self.preview_top.saturating_sub(10),
+            Key::Right | Key::Char(' ') => self.preview_top = (self.preview_top + 10).min(len.saturating_sub(1)),
+            Key::F(2) | Key::F(4) | Key::Backspace => self.screen = self.preview_return,
+            _ => {}
+        }
+        Effect::None
+    }
+
+    fn journal_key(&mut self, key: Key) -> Effect {
+        match key {
+            Key::F(1) => self.open_menu(vec![
+                ("Save", MenuAction::Save),
+                ("Previous day", MenuAction::PrevDay),
+                ("Next day", MenuAction::NextDay),
+                ("Today", MenuAction::Today),
+                ("Search", MenuAction::Search),
+                ("Preview", MenuAction::Preview),
+                ("Help", MenuAction::Help),
+            ]),
+            Key::F(2) => self.enter_preview(),
+            Key::F(3) => {
+                self.save_journal();
+            }
+            Key::F(4) => {
+                if !self.journal.modified || self.save_journal() {
+                    self.set_screen(ScreenId::Home);
+                }
+            }
+            k => self.edit_key(k),
+        }
+        Effect::None
+    }
+
+    fn search_key(&mut self, key: Key) -> Effect {
+        match key {
+            Key::Up => self.results_sel = self.results_sel.saturating_sub(1),
+            Key::Down => self.results_sel = (self.results_sel + 1).min(self.results.len().saturating_sub(1)),
+            Key::Enter => {
+                if !self.searched {
+                    match lib::search_journal(&mut self.kv, &self.query, SEARCH_LIMIT) {
+                        Ok(r) => {
+                            self.results = r;
+                            self.results_sel = 0;
+                            self.searched = true;
+                            if self.results.is_empty() {
+                                self.status = "No matches".into();
+                            }
+                        }
+                        Err(e) => self.status = e.message(),
+                    }
+                } else if let Some((date, _)) = self.results.get(self.results_sel).cloned() {
+                    self.journal_goto(date);
+                }
+            }
+            Key::Backspace if self.query.is_empty() => self.screen = ScreenId::Journal,
+            Key::Backspace => {
+                self.query.pop();
+                self.searched = false;
+                self.results.clear();
+            }
+            Key::F(4) => self.screen = ScreenId::Journal,
+            Key::Char(c) if is_typable(c) && self.query.chars().count() < MAX_FIELD => {
+                self.query.push(c);
+                self.searched = false;
+                self.results.clear();
+            }
+            _ => {}
+        }
+        Effect::None
+    }
+
+    fn typewriter_key(&mut self, key: Key) -> Effect {
+        match key {
+            Key::Enter => self.typewriter.append_newline(),
+            Key::Char(c) if is_typable(c) => self.typewriter.append_char(c),
+            Key::F(1) => self.open_menu(vec![("Done (summary)", MenuAction::Done), ("Help", MenuAction::Help)]),
+            Key::F(4) => {
+                self.save_draft();
+                self.screen = ScreenId::Summary;
+            }
+            _ => {} // no backspace, no cursor movement: that's the point
+        }
+        Effect::None
+    }
+
+    fn summary_key(&mut self, key: Key) -> Effect {
+        match key {
+            Key::Enter | Key::Char('s') => {
+                self.refresh_docs();
+                let name = lib::next_name(&self.docs, "Freewrite");
+                let r = lib::save_doc(&mut self.kv, &name, &self.typewriter.text());
+                if self.report(r, "") {
+                    let _ = lib::delete_draft(&mut self.kv);
+                    self.typewriter = TextBuffer::new();
+                    self.status = format!("Saved as \"{name}\"");
+                    self.set_screen(ScreenId::Home);
+                }
+            }
+            Key::Char('d') => {
+                self.confirm = Some(Confirm {
+                    text: "Discard this session? This can't be undone.".into(),
+                    hint: "y discard   n / F4 keep",
+                    kind: ConfirmKind::DiscardDraft,
+                })
+            }
+            Key::Char('k') => self.set_screen(ScreenId::Home), // draft stays saved
+            k if k.is_back() => self.screen = ScreenId::Typewriter,
+            _ => {}
+        }
+        Effect::None
+    }
+
+    fn settings_key(&mut self, key: Key) -> Effect {
+        match key {
+            Key::Up => self.settings_sel = self.settings_sel.saturating_sub(1),
+            Key::Down => self.settings_sel = (self.settings_sel + 1).min(2),
+            Key::Enter | Key::Left | Key::Right => {
+                match self.settings_sel {
+                    0 => self.config.autosave = !self.config.autosave,
+                    1 => self.config.show_line_numbers = !self.config.show_line_numbers,
+                    _ => {
+                        let step = if key == Key::Left { 2 } else { 1 };
+                        self.config.default_mode = (self.config.default_mode + step) % 3;
+                    }
+                }
+                self.save_config();
+            }
+            k if k.is_back() => self.set_screen(ScreenId::Home),
+            _ => {}
+        }
+        Effect::None
+    }
+
+    fn rename_key(&mut self, key: Key) -> Effect {
+        match key {
+            Key::Enter => {
+                let saved = self.docs.contains(&self.doc_name);
+                let result = if saved {
+                    lib::rename_doc(&mut self.kv, &self.doc_name, &self.rename, &self.editor.text())
+                } else {
+                    // Never saved: only the name changes, but it must be free.
+                    lib::validate_name(&self.rename).and_then(|n| {
+                        if self.docs.contains(&n) {
+                            Err(LibError::NameTaken)
+                        } else {
+                            Ok(n)
+                        }
+                    })
+                };
+                match result {
+                    Ok(name) => {
+                        if saved {
+                            self.editor.modified = false;
+                        }
+                        self.doc_name = name;
+                        self.refresh_docs();
+                        self.screen = ScreenId::Editor;
+                    }
+                    Err(e) => self.status = e.message(),
+                }
+            }
+            Key::Backspace => {
+                self.rename.pop();
+            }
+            Key::F(4) => self.screen = ScreenId::Editor,
+            Key::Char(c) if is_typable(c) && self.rename.chars().count() < lib::MAX_NAME_CHARS => self.rename.push(c),
+            _ => {}
+        }
+        Effect::None
+    }
+
+    fn export_key(&mut self, key: Key) -> Effect {
+        match key {
+            Key::Up => self.export_sel = 0,
+            Key::Down => self.export_sel = 1,
+            Key::Enter if self.export_sel == 0 => {
+                self.screen = ScreenId::Exporting;
+                self.export_code = None;
+                return Effect::StartTcpExport(self.editor.text());
+            }
+            Key::Enter => {
+                let text = self.editor.text();
+                let bad = untypable_over_usb(&text);
+                if bad > 0 {
+                    self.confirm = Some(Confirm {
+                        text: format!("{bad} characters can't be typed by a USB keyboard and will be lost. Type anyway?"),
+                        hint: "y type   n / F4 cancel",
+                        kind: ConfirmKind::UsbAnyway,
+                    });
+                } else {
+                    self.screen = ScreenId::Editor;
+                    return Effect::UsbType(text);
+                }
+            }
+            k if k.is_back() => self.screen = ScreenId::Editor,
+            _ => {}
+        }
+        Effect::None
+    }
+
+    fn menu_key(&mut self, key: Key) -> Effect {
+        let menu = self.menu.as_mut().expect("menu open");
+        match key {
+            Key::Up => menu.selected = menu.selected.saturating_sub(1),
+            Key::Down => menu.selected = (menu.selected + 1).min(menu.items.len() - 1),
+            Key::Enter => {
+                let action = menu.items[menu.selected].1;
+                self.menu = None;
+                return self.menu_action(action);
+            }
+            Key::F(1) | Key::F(4) | Key::Backspace => self.menu = None,
+            _ => {}
+        }
+        Effect::None
+    }
+
+    fn menu_action(&mut self, action: MenuAction) -> Effect {
+        match action {
+            MenuAction::Help => self.show_help(),
+            MenuAction::Save => {
+                if self.screen == ScreenId::Journal {
+                    self.save_journal();
+                } else {
+                    self.save_doc();
+                }
+            }
+            MenuAction::Preview => self.enter_preview(),
+            MenuAction::Export => {
+                self.export_sel = 0;
+                self.screen = ScreenId::Export;
+            }
+            MenuAction::Rename => {
+                self.refresh_docs();
+                self.rename = self.doc_name.clone();
+                self.screen = ScreenId::Rename;
+            }
+            MenuAction::DeleteCurrent => self.ask_delete(self.doc_name.clone()),
+            MenuAction::NewDoc => {
+                if self.screen == ScreenId::Editor && self.editor.modified && !self.save_doc() {
+                    return Effect::None;
+                }
+                self.new_doc();
+            }
+            MenuAction::OpenDoc => return self.docs_key(Key::Enter),
+            MenuAction::DeleteSelected => return self.docs_key(Key::Char('d')),
+            MenuAction::PrevDay => self.journal_goto(crate::dates::prev_day(&self.journal_date)),
+            MenuAction::NextDay => self.journal_goto(crate::dates::next_day(&self.journal_date)),
+            MenuAction::Today => match self.today.clone() {
+                Some(d) => self.journal_goto(d),
+                None => self.status = "Clock not set".into(),
+            },
+            MenuAction::Search => {
+                self.query.clear();
+                self.results.clear();
+                self.searched = false;
+                self.screen = ScreenId::Search;
+            }
+            MenuAction::Done => return self.typewriter_key(Key::F(4)),
+        }
+        Effect::None
+    }
+
+    fn confirm_key(&mut self, key: Key) -> Effect {
+        let kind = self.confirm.as_ref().expect("confirm open").kind.clone();
+        let yes = matches!(key, Key::Char('y') | Key::Char('Y') | Key::Enter);
+        let no = matches!(key, Key::Char('n') | Key::Char('N'));
+        let cancel = matches!(key, Key::F(4) | Key::Backspace);
+        if !(yes || no || cancel) {
+            return Effect::None;
+        }
+        self.confirm = None;
+        match kind {
+            ConfirmKind::DeleteDoc(name) if yes => {
+                let r = lib::delete_doc(&mut self.kv, &name);
+                if let Err(e) = r {
+                    self.status = e.message();
+                } else {
+                    self.status = format!("Deleted \"{name}\"");
+                    if name == self.doc_name && self.screen != ScreenId::Docs {
+                        self.editor = TextBuffer::new();
+                        self.doc_name.clear();
+                    }
+                    self.refresh_docs();
+                    self.set_screen(ScreenId::Docs);
+                }
+            }
+            ConfirmKind::DiscardDraft if yes => {
+                let _ = lib::delete_draft(&mut self.kv);
+                self.typewriter = TextBuffer::new();
+                self.set_screen(ScreenId::Home);
+            }
+            ConfirmKind::LeaveEditor if yes => {
+                if self.save_doc() {
+                    self.refresh_docs();
+                    self.set_screen(ScreenId::Docs);
+                }
+            }
+            ConfirmKind::LeaveEditor if no => {
+                self.editor.modified = false;
+                self.refresh_docs();
+                self.set_screen(ScreenId::Docs);
+            }
+            ConfirmKind::UsbAnyway if yes => {
+                self.screen = ScreenId::Editor;
+                return Effect::UsbType(self.editor.text());
+            }
+            _ => {}
+        }
+        Effect::None
+    }
+}
+
+fn help(screen: ScreenId) -> &'static str {
+    match screen {
+        ScreenId::Editor => {
+            "EDITOR\n\nF1  Menu (save, export, rename, delete, new)\nF2  Preview\nF3  Save\nF4  Back to documents\n\nArrows  Move the cursor\nEnter  New line\nBackspace  Delete"
+        }
+        ScreenId::Docs => {
+            "DOCUMENTS\n\nUp/Down  Choose\nEnter  Open\nn  New document\nd  Delete (asks first)\nF1  Menu\nF4 / Backspace  Back"
+        }
+        ScreenId::Journal => {
+            "JOURNAL\n\nOne entry per day.\nF1  Menu (days, today, search)\nF2  Preview\nF3  Save\nF4  Back (saves)\n\nA cleared entry is deleted."
+        }
+        ScreenId::Typewriter => {
+            "TYPEWRITER\n\nType freely: no backspace,\nno cursor movement.\nThe draft is kept if you leave.\n\nF1  Menu\nF4  Finish (summary)"
+        }
+        _ => {
+            "WRITER\n\nDocuments: markdown editor\nJournal: one entry per day\nTypewriter: forward-only\n\nF1  Menu\nF2  Preview (editor, journal)\nF3  Save\nF4  Back\nBackspace  Back on lists"
+        }
+    }
+}

@@ -1,0 +1,506 @@
+//! Screen-flow tests: key sequences as the device delivers them.
+
+use precursor_appkit_core::keys::Key;
+
+use crate::app::{Effect, ScreenId, Writer};
+use crate::library::{self as lib, MemKv};
+
+const F1: Key = Key::F(1);
+const F2: Key = Key::F(2);
+const F3: Key = Key::F(3);
+const F4: Key = Key::F(4);
+
+fn w() -> Writer<MemKv> {
+    let mut w = Writer::new(MemKv::default());
+    w.set_today(Some("2026-11-20".into()));
+    w
+}
+
+fn typ(w: &mut Writer<MemKv>, s: &str) {
+    for c in s.chars() {
+        let k = if c == '\n' { Key::Enter } else { Key::Char(c) };
+        w.on_key(k);
+    }
+}
+
+fn keys(w: &mut Writer<MemKv>, ks: &[Key]) -> Vec<Effect> { ks.iter().map(|k| w.on_key(*k)).collect() }
+
+/// Home → Documents → new document.
+fn new_doc(w: &mut Writer<MemKv>) {
+    home_to(w, 0);
+    w.on_key(Key::Char('n'));
+    assert_eq!(w.screen(), ScreenId::Editor);
+}
+
+fn home_to(w: &mut Writer<MemKv>, item: usize) {
+    for _ in 0..5 {
+        w.on_key(Key::Up);
+    }
+    for _ in 0..item {
+        w.on_key(Key::Down);
+    }
+    w.on_key(Key::Enter);
+}
+
+#[test]
+fn f_keys_replace_escape_prefix() {
+    // Audit: preview/save/export/quit were behind Esc, which the device lacks.
+    let mut w = w();
+    new_doc(&mut w);
+    typ(&mut w, "# Hi");
+    w.on_key(F2);
+    assert_eq!(w.screen(), ScreenId::Preview);
+    w.on_key(F2);
+    assert_eq!(w.screen(), ScreenId::Editor);
+    w.on_key(F3);
+    assert_eq!(w.status(), "Saved");
+    assert_eq!(lib::load_doc(w.kv(), "Untitled").unwrap().as_deref(), Some("# Hi"));
+    w.on_key(F1);
+    assert!(w.menu().unwrap().labels().contains(&"Export"));
+    w.on_key(F4);
+    assert!(w.menu().is_none(), "F4 closes the menu first");
+    w.on_key(F4);
+    assert_eq!(w.screen(), ScreenId::Docs);
+    w.on_key(F4);
+    assert_eq!(w.screen(), ScreenId::Home);
+    assert_eq!(w.on_key(F4), Effect::Leave);
+}
+
+#[test]
+fn escape_char_is_inert() {
+    let mut w = w();
+    new_doc(&mut w);
+    w.on_key(Key::Char('a'));
+    // 0x1B is a control char: decode drops it, and even a raw Char is not typed.
+    assert_eq!(Key::from_char('\u{1b}'), None);
+    w.on_key(Key::Char('\u{1b}'));
+    assert_eq!(w.buffer().text(), "a");
+}
+
+#[test]
+fn every_screen_has_a_back_key() {
+    let mut w = w();
+    // Settings, help, docs: Backspace goes back
+    for item in [0, 3, 4] {
+        home_to(&mut w, item);
+        assert_ne!(w.screen(), ScreenId::Home);
+        w.on_key(Key::Backspace);
+        assert_eq!(w.screen(), ScreenId::Home, "item {item}");
+    }
+    // Journal, typewriter: F4
+    home_to(&mut w, 1);
+    assert_eq!(w.screen(), ScreenId::Journal);
+    w.on_key(F4);
+    assert_eq!(w.screen(), ScreenId::Home);
+    home_to(&mut w, 2);
+    keys(&mut w, &[F4, F4]);
+    assert_eq!(w.screen(), ScreenId::Typewriter, "summary F4 returns to typing");
+    keys(&mut w, &[F4, Key::Char('k')]);
+    assert_eq!(w.screen(), ScreenId::Home);
+}
+
+#[test]
+fn emoji_and_cjk_typing_never_panics() {
+    let mut w = w();
+    new_doc(&mut w);
+    typ(&mut w, "😊a福\né");
+    keys(&mut w, &[Key::Backspace, Key::Up, Key::Right, Key::Right, Key::Backspace, Key::Down, Key::Left]);
+    typ(&mut w, "x");
+    assert!(w.buffer().text().contains('x'));
+    let rows = w.edit_rows();
+    assert!(rows.iter().any(|r| r.cursor.is_some()));
+}
+
+#[test]
+fn delete_asks_first() {
+    // Audit: 'd' in the list deleted immediately.
+    let mut w = w();
+    new_doc(&mut w);
+    typ(&mut w, "keep me");
+    keys(&mut w, &[F3, F4]);
+    assert_eq!(w.docs(), ["Untitled"]);
+    w.on_key(Key::Char('d'));
+    assert!(w.confirm().is_some());
+    w.on_key(Key::Char('n'));
+    assert_eq!(w.docs(), ["Untitled"]);
+    keys(&mut w, &[Key::Char('d'), F4]);
+    assert_eq!(w.docs(), ["Untitled"], "F4 cancels");
+    keys(&mut w, &[Key::Char('d'), Key::Char('y')]);
+    assert!(w.docs().is_empty());
+    assert_eq!(lib::load_doc(w.kv(), "Untitled").unwrap(), None);
+}
+
+#[test]
+fn delete_current_from_editor_menu_asks_first() {
+    let mut w = w();
+    new_doc(&mut w);
+    typ(&mut w, "x");
+    w.on_key(F3);
+    w.on_key(F1);
+    for _ in 0..4 {
+        w.on_key(Key::Down); // "Delete document"
+    }
+    w.on_key(Key::Enter);
+    assert!(w.confirm().is_some());
+    w.on_key(Key::Char('y'));
+    assert_eq!(w.screen(), ScreenId::Docs);
+    assert!(w.docs().is_empty());
+}
+
+#[test]
+fn rename_refuses_existing_name() {
+    // Audit: renaming onto another document overwrote it.
+    let mut w = w();
+    new_doc(&mut w);
+    typ(&mut w, "first");
+    keys(&mut w, &[F3, F4, Key::Char('n')]);
+    typ(&mut w, "second");
+    w.on_key(F3);
+    assert_eq!(w.doc_name(), "Untitled 2");
+    w.on_key(F1);
+    for _ in 0..3 {
+        w.on_key(Key::Down); // Rename
+    }
+    w.on_key(Key::Enter);
+    assert_eq!(w.screen(), ScreenId::Rename);
+    for _ in 0..20 {
+        w.on_key(Key::Backspace);
+    }
+    typ(&mut w, "Untitled");
+    w.on_key(Key::Enter);
+    assert_eq!(w.screen(), ScreenId::Rename, "refused");
+    assert!(w.status().contains("exists"));
+    assert_eq!(lib::load_doc(w.kv(), "Untitled").unwrap().as_deref(), Some("first"));
+    // arrows are not typed into the name
+    keys(&mut w, &[Key::Left, Key::Up, Key::Char('\u{F700}')]);
+    assert_eq!(w.rename_input(), "Untitled");
+    typ(&mut w, " B");
+    w.on_key(Key::Enter);
+    assert_eq!(w.screen(), ScreenId::Editor);
+    assert_eq!(w.doc_name(), "Untitled B");
+    assert_eq!(lib::list_docs(w.kv()).unwrap(), ["Untitled", "Untitled B"]);
+}
+
+#[test]
+fn leaving_modified_editor_asks() {
+    let mut w = w();
+    new_doc(&mut w);
+    typ(&mut w, "draft");
+    w.on_key(F4);
+    assert!(w.confirm().is_some());
+    w.on_key(F4);
+    assert_eq!(w.screen(), ScreenId::Editor, "F4 cancels");
+    keys(&mut w, &[F4, Key::Char('n')]);
+    assert_eq!(w.screen(), ScreenId::Docs);
+    assert!(w.docs().is_empty(), "discarded, never saved");
+    w.on_key(Key::Char('n'));
+    typ(&mut w, "kept");
+    keys(&mut w, &[F4, Key::Char('y')]);
+    assert_eq!(w.docs(), ["Untitled"]);
+}
+
+#[test]
+fn save_failure_keeps_modified_and_says_so() {
+    // Audit: write errors were dropped and the document shown as saved.
+    let mut w = w();
+    new_doc(&mut w);
+    typ(&mut w, "x");
+    w.kv().fail = 1;
+    w.on_key(F3);
+    assert!(w.status().starts_with("Not saved"));
+    assert!(w.buffer().modified);
+    w.on_key(F3);
+    assert_eq!(w.status(), "Saved");
+    assert!(!w.buffer().modified);
+}
+
+#[test]
+fn preview_scrolls() {
+    // Audit: preview ignored every key and showed only lines near the cursor.
+    let mut w = w();
+    new_doc(&mut w);
+    for i in 0..30 {
+        typ(&mut w, &format!("line {i}\n"));
+    }
+    w.on_key(F2);
+    assert_eq!(w.preview_top(), 0);
+    keys(&mut w, &[Key::Down, Key::Down]);
+    assert_eq!(w.preview_lines()[0].text, "line 2");
+    w.on_key(Key::Right);
+    assert_eq!(w.preview_top(), 12);
+    for _ in 0..10 {
+        w.on_key(Key::Right);
+    }
+    assert_eq!(w.preview_top(), 30, "clamped to the last line");
+    w.on_key(Key::Up);
+    w.on_key(Key::Backspace);
+    assert_eq!(w.screen(), ScreenId::Editor);
+}
+
+#[test]
+fn journal_needs_clock() {
+    // Audit: with the RTC unset the journal filed entries under 1970-01-01.
+    let mut w = Writer::new(MemKv::default());
+    home_to(&mut w, 1);
+    assert_eq!(w.screen(), ScreenId::Home);
+    assert!(w.status().contains("Clock not set"));
+}
+
+#[test]
+fn journal_entry_cleared_is_deleted_and_days_navigate() {
+    let mut w = w();
+    home_to(&mut w, 1);
+    assert_eq!(w.journal_date(), "2026-11-20");
+    typ(&mut w, "today");
+    // menu: previous day saves first
+    keys(&mut w, &[F1, Key::Down, Key::Enter]);
+    assert_eq!(w.journal_date(), "2026-11-19");
+    assert_eq!(lib::load_entry(w.kv(), "2026-11-20").unwrap().as_deref(), Some("today"));
+    keys(&mut w, &[F1, Key::Down, Key::Down, Key::Enter]);
+    assert_eq!(w.journal_date(), "2026-11-20");
+    assert_eq!(w.buffer().text(), "today");
+    // clear it and leave
+    for _ in 0..5 {
+        w.on_key(Key::Right);
+    }
+    for _ in 0..5 {
+        w.on_key(Key::Backspace);
+    }
+    w.on_key(F4);
+    assert_eq!(lib::load_entry(w.kv(), "2026-11-20").unwrap(), None);
+    assert!(lib::journal_dates(w.kv()).unwrap().is_empty());
+}
+
+#[test]
+fn unchanged_journal_day_navigation_does_not_write() {
+    let mut w = w();
+    home_to(&mut w, 1);
+    w.kv().fail = 2; // any write would fail and show "Not saved"
+    keys(&mut w, &[F1, Key::Down, Key::Enter]);
+    // the load itself used one injected failure; no "Not saved" message
+    assert!(!w.status().starts_with("Not saved"));
+}
+
+#[test]
+fn search_accepts_q_and_opens_result() {
+    // Audit: 'q' on an empty query left search, so "quiet" was unsearchable.
+    let mut w = w();
+    lib::save_entry(w.kv(), "2026-01-05", "a quiet day").unwrap();
+    home_to(&mut w, 1);
+    keys(&mut w, &[F1, Key::Down, Key::Down, Key::Down, Key::Down, Key::Enter]);
+    assert_eq!(w.screen(), ScreenId::Search);
+    typ(&mut w, "quiet");
+    assert_eq!(w.query(), "quiet");
+    w.on_key(Key::Enter);
+    assert_eq!(w.results().len(), 1);
+    w.on_key(Key::Enter);
+    assert_eq!(w.screen(), ScreenId::Journal);
+    assert_eq!(w.journal_date(), "2026-01-05");
+}
+
+#[test]
+fn typewriter_filters_arrows_and_keeps_draft() {
+    // Audit: arrows typed literal glyphs; the session was lost to one key or a crash.
+    let mut w = w();
+    home_to(&mut w, 2);
+    typ(&mut w, "free");
+    keys(&mut w, &[Key::Left, Key::Up, Key::Backspace, Key::Char('\u{F701}')]);
+    assert_eq!(w.buffer().text(), "free");
+    w.on_background();
+    assert_eq!(lib::load_draft(w.kv()).unwrap().as_deref(), Some("free"));
+    // a fresh app resumes the draft
+    let kv = std::mem::take(w.kv());
+    let mut w2 = Writer::new(kv);
+    home_to(&mut w2, 2);
+    assert_eq!(w2.buffer().text(), "free");
+    assert!(w2.status().contains("Resumed"));
+    typ(&mut w2, "!");
+    assert_eq!(w2.buffer().text(), "free!");
+    // summary: discard asks first
+    keys(&mut w2, &[F4, Key::Char('d')]);
+    assert!(w2.confirm().is_some());
+    keys(&mut w2, &[Key::Char('n')]);
+    assert_eq!(w2.screen(), ScreenId::Summary);
+    keys(&mut w2, &[Key::Char('s')]);
+    assert_eq!(w2.screen(), ScreenId::Home);
+    assert_eq!(lib::load_doc(w2.kv(), "Freewrite").unwrap().as_deref(), Some("free!"));
+    assert_eq!(lib::load_draft(w2.kv()).unwrap(), None);
+}
+
+#[test]
+fn autosave_only_when_modified() {
+    // Audit: background autosave wrote and synced even when nothing changed.
+    let mut w = w();
+    new_doc(&mut w);
+    typ(&mut w, "x");
+    w.on_background();
+    assert!(!w.buffer().modified);
+    w.on_key(Key::Left); // clears the status line, doesn't modify
+    w.kv().fail = 1;
+    w.on_background();
+    assert!(w.status().is_empty(), "no write attempted: {}", w.status());
+}
+
+#[test]
+fn autosave_off_leaves_edits_unsaved() {
+    let mut w = w();
+    home_to(&mut w, 3);
+    w.on_key(Key::Enter); // autosave off
+    assert!(!w.config().autosave);
+    assert!(!lib::load_config(w.kv()).unwrap().autosave);
+    w.on_key(F4);
+    new_doc(&mut w);
+    typ(&mut w, "x");
+    w.on_background();
+    assert!(w.buffer().modified);
+}
+
+#[test]
+fn settings_cycle_and_persist() {
+    let mut w = w();
+    home_to(&mut w, 3);
+    keys(&mut w, &[Key::Down, Key::Enter, Key::Down, Key::Right, Key::Right]);
+    let c = lib::load_config(w.kv()).unwrap();
+    assert!(c.show_line_numbers);
+    assert_eq!(c.default_mode, 2);
+    let w2 = Writer::new(std::mem::take(w.kv()));
+    assert_eq!(w2.home_selected(), 2, "starts on the configured mode");
+}
+
+#[test]
+fn unreadable_settings_are_not_overwritten() {
+    let mut kv = MemKv::default();
+    lib::Kv::put(&mut kv, lib::SETTINGS, "config", b"{bad json").unwrap();
+    let mut w = Writer::new(kv);
+    assert!(w.status().contains("Settings"));
+    home_to(&mut w, 3);
+    w.on_key(Key::Enter);
+    assert!(w.status().contains("not saved"));
+}
+
+#[test]
+fn soft_wrap_and_line_numbers() {
+    let mut w = w();
+    w.set_geometry(10, 5);
+    new_doc(&mut w);
+    typ(&mut w, "the quick brown fox jumps");
+    let rows = w.edit_rows();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].text, "the quick ");
+    assert_eq!(rows[2].cursor, Some(5));
+    // enable line numbers: gutter narrows the text
+    let mut w = w_with_numbers();
+    w.set_geometry(15, 5);
+    new_doc(&mut w);
+    typ(&mut w, "the quick brown fox\nb");
+    let rows = w.edit_rows();
+    assert_eq!(rows[0].line_no, Some(1));
+    assert_eq!(rows[1].line_no, None, "continuation row");
+    assert_eq!(rows.last().unwrap().line_no, Some(2));
+}
+
+fn w_with_numbers() -> Writer<MemKv> {
+    let mut kv = MemKv::default();
+    lib::save_config(&mut kv, &lib::Config { show_line_numbers: true, ..lib::Config::default() }).unwrap();
+    let mut w = Writer::new(kv);
+    w.set_today(Some("2026-11-20".into()));
+    w
+}
+
+#[test]
+fn viewport_follows_cursor() {
+    let mut w = w();
+    w.set_geometry(20, 3);
+    new_doc(&mut w);
+    for i in 0..10 {
+        typ(&mut w, &format!("{i}\n"));
+    }
+    let rows = w.edit_rows();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.last().unwrap().cursor.is_some());
+    for _ in 0..10 {
+        w.on_key(Key::Up);
+    }
+    assert_eq!(w.edit_rows()[0].text, "0");
+}
+
+#[test]
+fn tcp_export_flow_and_cancel() {
+    let mut w = w();
+    new_doc(&mut w);
+    typ(&mut w, "body");
+    keys(&mut w, &[F1, Key::Down, Key::Down, Key::Enter]);
+    assert_eq!(w.screen(), ScreenId::Export);
+    assert_eq!(w.on_key(Key::Enter), Effect::StartTcpExport("body".into()));
+    assert_eq!(w.screen(), ScreenId::Exporting);
+    w.export_started("123456".into());
+    assert_eq!(w.export_code(), Some("123456"));
+    assert_eq!(w.on_key(F4), Effect::CancelExport);
+    assert_eq!(w.screen(), ScreenId::Editor);
+    assert_eq!(w.export_code(), None);
+    // a late result after cancel only reports
+    w.export_finished(Err("cancelled".into()));
+    assert_eq!(w.screen(), ScreenId::Editor);
+}
+
+#[test]
+fn usb_export_warns_about_untypable_text() {
+    let mut w = w();
+    new_doc(&mut w);
+    typ(&mut w, "café");
+    keys(&mut w, &[F1, Key::Down, Key::Down, Key::Enter, Key::Down]);
+    assert_eq!(w.on_key(Key::Enter), Effect::None);
+    assert!(w.confirm().unwrap().text.starts_with("1 characters"));
+    assert_eq!(w.on_key(Key::Char('y')), Effect::UsbType("café".into()));
+    w.export_finished(Ok(4));
+    assert_eq!(w.status(), "Exported 4 bytes");
+}
+
+#[test]
+fn opening_unreadable_document_does_not_open_blank() {
+    // Audit: a failed load showed an empty buffer under the same name with autosave on.
+    let mut w = w();
+    lib::save_doc(w.kv(), "Broken", "x").unwrap();
+    lib::Kv::put(w.kv(), lib::DOCS, "doc_Broken", b"{\"version\":99,\"title\":\"\",\"content\":\"\"}").unwrap();
+    keys(&mut w, &[Key::Enter, Key::Enter]);
+    assert_eq!(w.screen(), ScreenId::Docs);
+    assert!(w.status().contains("newer"));
+}
+
+#[test]
+fn reload_after_basis_change() {
+    let mut w = w();
+    lib::save_doc(w.kv(), "A", "one").unwrap();
+    keys(&mut w, &[Key::Enter, Key::Enter]);
+    assert_eq!(w.buffer().text(), "one");
+    // the basis holding "A" is locked
+    *w.kv() = MemKv::default();
+    w.reload();
+    assert_eq!(w.screen(), ScreenId::Docs);
+    assert!(w.docs().is_empty());
+    // with unsaved edits the buffer stays
+    lib::save_doc(w.kv(), "B", "two").unwrap();
+    w.reload();
+    keys(&mut w, &[Key::Enter]);
+    typ(&mut w, "!");
+    *w.kv() = MemKv::default();
+    w.reload();
+    assert_eq!(w.screen(), ScreenId::Editor);
+    assert!(w.status().contains("Storage changed"));
+}
+
+#[test]
+fn help_reachable_and_closes() {
+    let mut w = w();
+    new_doc(&mut w);
+    w.on_key(F1);
+    for _ in 0..10 {
+        w.on_key(Key::Down);
+    }
+    w.on_key(Key::Enter);
+    assert_eq!(w.screen(), ScreenId::Help);
+    assert!(w.help_text().starts_with("EDITOR"));
+    assert!(!w.help_text().contains("Esc"));
+    w.on_key(Key::Backspace);
+    assert_eq!(w.screen(), ScreenId::Editor);
+}
