@@ -1,385 +1,129 @@
 # Writer
 
-**Three relationships with text on a device that keeps your words private.**
+A writing suite for [Precursor](https://precursor.dev): a markdown editor for documents, a journal with one entry per day, and a forward-only typewriter mode. Everything is stored in the PDDB, which encrypts it on the device. Nothing leaves the device unless you export it.
+
+Status: builds at the toolkit's xous-core anchor, clippy-clean, host tests pass (`cd core && cargo test`). **Not yet verified on Renode or hardware**: `capture.py` is written for the 0.3 F-key flow but the Renode capture hasn't been run. Screenshots in `screenshots/` are from version 0.2 and show the old layout.
+
+## Features
+
+- **Documents**: create, open, rename, delete (asks first). Soft-wrapped editing in a monospace font so the caret sits where the text is. Optional line numbers. Word count in the status line. Emoji, accents and CJK can be typed and edited; the cursor never lands inside a multi-byte character.
+- **Preview**: headings, lists, block quotes, fenced code blocks and horizontal rules rendered line by line; `**bold**`, `__bold__`, backticks and `[links](url)` are shown as plain text. Scrolls through the whole document.
+- **Journal**: one entry per day from the device clock. Previous / next day and today from the menu; switching days saves first. Search across all entries (case-insensitive, newest first, up to 50 matching lines); Enter opens a result. Clearing an entry deletes it. If the clock isn't set the journal won't open (0.2 filed entries under 1970-01-01).
+- **Typewriter**: append only, no backspace, no cursor movement. The session is kept as a draft when you leave or the app loses focus, and resumes next time. The summary shows words, characters and lines and lets you save it as a document ("Freewrite", "Freewrite 2", …), discard it (asks first) or keep the draft.
+- **Export** from the editor menu:
+  - **TCP**: the device listens on port 7879 and shows a one-time six-digit code. Send the code first: `echo 123456 | nc <device-ip> 7879 > doc.md`. Three wrong codes or two minutes without a client end the export; F4 cancels. The text travels unencrypted on your local network. The code comes from the TRNG; if the TRNG fails, there is no export.
+  - **USB keyboard**: types the document on the connected computer through the USB HID autotype API. Characters a USB keyboard can't type are counted first and you're asked before they're dropped.
+- **Settings**: autosave when leaving or losing focus (on by default), line numbers, and which home item is selected at start.
+
+## Keys
+
+The device has no Escape key, and `∴` opens the system menu without reaching the app. Commands are on F-keys.
+
+| Key | Action |
+|---|---|
+| F1 | Menu for the current screen (Up/Down, Enter; F1, F4 or Backspace closes it) |
+| F2 | Preview on/off (editor, journal) |
+| F3 | Save (editor, journal) |
+| F4 | Back. In the editor with unsaved changes it asks: `y` save, `n` discard, F4 cancel |
+| Backspace | Delete on text screens; back on lists, settings and help |
+| Arrows | Move the cursor (editing) / choose (lists) / scroll (preview: ←→ page) |
+| Enter | New line (editing) / open or choose (lists) |
+
+| Screen | Key | Action |
+|---|---|---|
+| Home | Enter | Documents, Journal, Typewriter, Settings, Help |
+| | F4 / Backspace | Leave the app (it keeps running; unsaved work is autosaved if enabled) |
+| Documents | `n` / `d` | New document / delete selected (asks) |
+| Editor menu | | Save, Preview, Export, Rename, Delete document, New document, Help |
+| Journal menu | | Save, Previous day, Next day, Today, Search, Preview, Help |
+| Search | type, Enter | Search; Enter again opens the selected result. F4 back |
+| Typewriter | F4 | Finish and show the summary |
+| Summary | Enter or `s` / `d` / `k` / F4 | Save as document / discard (asks) / keep draft and go home / keep typing |
+| Rename | type, Enter | Rename (an existing name is refused). F4 cancel |
+| Confirm | `y` or Enter / `n` / F4 | Yes / No / Cancel |
+
+## Storage
+
+| PDDB dictionary | Key | Contents |
+|---|---|---|
+| `writer.docs` | `_index` | JSON: `version`, document names |
+| `writer.docs` | `doc_<name>` | JSON: `version`, title, content |
+| `writer.journal` | `_index` | JSON: `version`, dates with an entry |
+| `writer.journal` | `YYYY-MM-DD` | JSON: `version`, text |
+| `writer.settings` | `config` | JSON: `version`, default mode, autosave, line numbers |
+| `writer.settings` | `typewriter_draft` | JSON: `version`, text |
+
+- Every write goes through `precursor-appkit`'s `Store`: delete the key in its basis, rewrite, sync. 0.2 wrote over values in place, so a shorter document kept the end of the old one.
+- Saves happen on F3, on leaving a screen (asked or autosaved), and on focus loss only when something changed. A failed save says "Not saved" and keeps the changes marked unsaved.
+- 0.2 binary records (documents, index, settings) and raw-text journal entries still load and are rewritten as JSON the next time they're saved. A record written by a newer version, or one that can't be parsed, isn't opened or overwritten; unreadable settings are used as defaults but not saved over.
+- Data is reloaded when a PDDB basis is locked or unlocked. A document with unsaved edits stays open and the status line says so.
+- Names: up to 40 characters, no control characters.
+
+## Limitations
+
+- Renode capture not yet run; no on-device verification of this version.
+- Inline markdown is stripped, not styled (one font per line).
+- No undo, no selection, copy or paste, no Home/End keys.
+- Each key redraws the whole screen.
+- Journal dates come from the local time setting; there is no time-zone handling beyond that.
+- TCP export is plaintext; use it only on a network you trust, or use USB autotype.
+
+## Layout
 
 ```
-Writing is thinking made visible.
-And thinking should be private.
-```
-
----
-
-## What This Is
-
-Writer is a writing suite for [Precursor](https://precursor.dev) — bunnie Huang's open-source, auditable secure computing handheld. It provides three distinct modes for three distinct acts: a Markdown Editor for revision, a Journal for reflection, and a Typewriter for flow. Each mode embodies a different philosophy of what writing is for. All of them store your words in hardware-encrypted flash. None of them connect to anything.
-
-There is no cloud sync. No collaborative editing. No AI rewriting your sentences. No analytics tracking your word count streaks. Writer is a room with a closed door, a keyboard, and a screen that shows only black and white. What you write there is yours.
-
----
-
-## Why This Project
-
-Most writing software is built around the assumption that your words should be accessible — from any device, on any network, backed up to someone else's server. The features follow from that assumption: sync, sharing, version history stored in the cloud, AI assistants trained on other people's writing offering to finish your sentences.
-
-But some writing should not be accessible. A journal entry about a difficult day. A first draft so rough you'd be embarrassed if anyone read it. A letter you need to write but may never send. The thinking-out-loud that precedes the polished version. This kind of writing needs a different tool — one that treats privacy not as a feature to be toggled but as a structural guarantee. No network stack in the writing path. No export unless you explicitly choose it. Encryption by default, not by configuration.
-
-Writer exists because the act of writing honestly requires the confidence that no one is reading over your shoulder.
-
----
-
-## Why Precursor
-
-Precursor is not an obvious platform for a writing tool. The screen is small. The CPU is slow. The display shows only black and white. But every constraint turns out to serve the writing.
-
-**Physical keyboard for real typing.** Precursor has actual keys. Not a glass slab pretending to be keys. You feel the letters. Your fingers learn the shortcuts. Writing on Precursor feels like writing, not like tapping.
-
-**1-bit display eliminates visual distraction.** No color. No font rendering decisions. No syntax highlighting in seventeen shades of purple. The monochrome screen reduces text to its essentials: black marks on a white field. The constraint that sounds most limiting is the one that matters most. A writing tool should show you your words and nothing else.
-
-**PDDB encryption means your journal is private by default.** The Plausibly Deniable DataBase encrypts everything at the storage layer. Your journal entries, your drafts, your typewriter sessions — all encrypted on-device before they touch flash memory. You do not enable encryption. You cannot disable it. Privacy is not a setting. It is the architecture.
-
-**Esc-prefix commands as vim-like muscle memory.** Every printable character goes to your text. Commands live behind a single Esc press followed by one letter — `Esc s` to save, `Esc p` to preview, `Esc q` to quit. No modifier keys to memorize. No menus to navigate. Once the pattern is in your fingers, the interface disappears.
-
----
-
-## How It Works
-
-### Three Modes for Three Kinds of Writing
-
-The **Markdown Editor** lets you revise — writing as craft, where you shape words until they're right. The **Journal** lets you reflect — writing as mirror, one entry per day, dated and honest. The **Typewriter** lets you flow — writing as movement, forward-only, no backspace, no editing, just the next word.
-
-### Universal Keys
-
-| Key | Action |
-|-----|--------|
-| F1 | Menu / Help |
-| F4 | Exit / Back |
-| F2 | Toggle Preview (in editor) |
-| F3 | Save (in editor/journal) |
-
-### Settings (Esc Commands — Work in Any Mode)
-
-| Key | Action |
-|-----|--------|
-| Esc then A | Toggle autosave on/off |
-| Esc then L | Toggle line numbers on/off |
-| Esc then 0 | Set default mode: Editor |
-| Esc then 1 | Set default mode: Journal |
-| Esc then 2 | Set default mode: Typewriter |
-
-Settings are automatically persisted to PDDB and restored on app launch.
-
-### Markdown Editor
-
-A multi-document text editor with line-level markdown styling and preview mode.
-
-- **Multi-document management** — create, open, rename, delete documents
-- **Line-level syntax styling** in edit mode:
-  - Headings -> Large/Bold GlyphStyle
-  - Code blocks -> Monospace GlyphStyle
-  - Block quotes -> indented with left bar
-  - Lists -> bullet/number prefix preserved
-  - Horizontal rules -> drawn line
-- **Preview mode** — rendered markdown with stripped prefixes
-- **Line numbers** — optional, toggle with Esc+L
-- **Word/character count** in status bar
-- **Export** — TCP push (port 7879) or USB keyboard autotype
-- **Auto-save** on exit and focus loss (configurable)
-
-**Controls (Edit Mode):**
-
-| Key | Action |
-|-----|--------|
-| Printable chars | Insert at cursor |
-| Enter | New line |
-| Backspace | Delete backward |
-| Arrows | Move cursor |
-| Home | Start of line |
-| Esc then p | Toggle preview |
-| Esc then s | Save document |
-| Esc then e | Export menu |
-| Esc then f | File menu |
-| Esc then q | Back to doc list |
-
-**File Menu Options:**
-
-| Option | Description |
-|--------|-------------|
-| New Document | Save current and create new |
-| Rename | Change document name |
-| Delete Current | Remove document from PDDB |
-| Back to Editor | Return to editing |
-
-**Controls (Document List):**
-
-| Key | Action |
-|-----|--------|
-| Enter | Open selected |
-| n | New document |
-| d | Delete selected |
-| Up/Down | Navigate |
-| q | Back to mode select |
-
-### Journal
-
-One entry per day, automatically keyed by date with date navigation.
-
-- **Auto-creates today's entry** on open
-- **Date navigation** — previous/next day via Esc+[ / Esc+]
-- **Weekday display** — header shows date and day of week (e.g., "2026-01-23 Thu")
-- **Auto-saves** on date change or exit
-- **Search with navigation** — find entries by keyword, navigate results with arrows, Enter to jump
-- **Word count** displayed in status bar
-- Date sourced from device RTC via `llio::LocalTime`
-
-**Controls:**
-
-| Key | Action |
-|-----|--------|
-| Printable/Enter/Backspace/Arrows | Edit entry |
-| Esc then [ | Previous day |
-| Esc then ] | Next day |
-| Esc then t | Jump to today |
-| Esc then / | Search entries |
-| Esc then s | Save current entry |
-| Esc then q | Save and back to mode select |
-
-**Search Controls:**
-
-| Key | Action |
-|-----|--------|
-| Type | Enter search query |
-| Enter | Execute search (or jump to selected result) |
-| Up/Down | Navigate search results |
-| Backspace | Delete character |
-| F4 | Cancel search |
-
-### Typewriter Mode
-
-Full-screen forward-only text entry for free-writing and first drafts.
-
-- **No backspace/delete** — once typed, it stays
-- **No cursor movement** — always appends at end
-- **Session-based** — starts fresh each time
-- **Live word counter** in status bar
-- **Session summary** on exit (words, characters, lines)
-- **Save option** — transfer session to editor documents
-
-**Controls:**
-
-| Key | Action |
-|-----|--------|
-| Printable chars | Append at end |
-| Enter | New line |
-| Esc then d | Done (show summary) |
-
-**Summary Screen:**
-
-| Key | Action |
-|-----|--------|
-| s | Save as document |
-| q | Discard session |
-
-### Export
-
-Export documents via network or USB keyboard.
-
-| Method | Description |
-|--------|-------------|
-| TCP (port 7879) | Device listens, retrieve with `nc <ip> 7879 > doc.md` |
-| USB Keyboard Autotype | Types document via USB HID keyboard emulation |
-
-**USB Autotype** uses the Xous USB HID API to type your document character-by-character on any connected computer. The device must be connected via USB and recognized as a keyboard. Export is always an explicit, deliberate action — nothing leaves the device without you choosing it.
-
----
-
-## Technical Architecture
-
-```
-writer-core/            Pure text logic (no Xous deps, host-testable)
+core/            writer-core: pure logic, no Xous deps, host-tested
+  buffer.rs      UTF-8-safe text buffer
+  wrap.rs        soft wrap and cursor placement
+  markdown.rs    line classification and preview model
+  library.rs     versioned records over a key-value trait
+  app.rs         screen state machine (F-key commands)
+  export.rs      one-time code and handshake check
+  tests.rs       key-sequence tests for every screen
 src/
-  main.rs               Event loop, state machine, key dispatch
-  editor.rs             Markdown editor state
-  journal.rs            Journal mode (date-keyed entries)
-  typewriter.rs         Typewriter mode (append-only)
-  render.rs             Drawing: line-by-line with GlyphStyle
-  storage.rs            PDDB operations (docs, journal, settings)
-  export.rs             TCP push + USB HID keyboard autotype
-  ui.rs                 Shared UI utilities
+  main.rs        GAM registration and message loop (precursor-appkit)
+  app.rs         PDDB-backed store, clock, exports
+  export.rs      TCP export thread, USB autotype
+  ui.rs          drawing
 ```
-
-### writer-core Library
-
-The `writer-core` crate provides platform-independent text editing logic, testable on the host:
-
-- `TextBuffer` struct: cursor, viewport scrolling, insert/delete/move operations
-- `LineKind` markdown classifier: headings, code blocks, quotes, lists, rules
-- `strip_prefix` for preview mode rendering
-- `WriterConfig` for settings persistence
-- Date utilities: epoch ms to YYYY-MM-DD, weekday calculation, prev/next day navigation
-- Binary serialization for PDDB document and config storage
-
-Run tests: `cargo test -p writer-core`
-
-### Design Decisions
-
-**Line-level styling.** One GlyphStyle per TextView. Whole-line classification avoids pixel-level text splitting. The Precursor display is 336 pixels wide — there is no room for inline formatting complexity. A line is a heading or it is not. A line is code or it is not. The constraint became the design.
-
-**Esc-prefix commands.** Every printable character belongs to the text. Esc followed by one letter triggers commands — similar to vim's leader key pattern. This means you never have to wonder whether a keypress will insert text or execute a command. The boundary is always clear: Esc transitions from writing to commanding. Anything else is writing.
-
-**Separate PDDB dictionaries.** `writer.docs`, `writer.journal`, and `writer.settings` keep concerns isolated. Documents, journal entries, and configuration never collide in the key namespace. Each dictionary can be listed, searched, and managed independently.
-
-**Forward-only typewriter.** Cursor always at end, no editing. This is not a missing feature — it is the feature. The typewriter mode exists to produce text without judgment. Backspace is the enemy of flow. When you cannot delete, you cannot second-guess. You can only write the next word.
-
-**TCP export.** Simpler than USB mass storage. Proven pattern from other Precursor apps. The device opens a TCP listener, you pull with netcat, the connection closes. No protocol negotiation, no driver installation, no file system mounting.
-
-**USB HID autotype.** Uses `usb-device-xous` crate's `send_str()` API for reliable character-by-character keyboard emulation. Connect the Precursor to any computer, trigger export, and the device types your document as if someone were at the keyboard. No drivers, no software installation, no trust required on the receiving machine.
-
-### PDDB Storage Layout
-
-All persistent data stored in three dictionaries:
-
-| Dictionary | Key Pattern | Format |
-|-----------|-------------|--------|
-| writer.docs | `doc_{name}` | Binary: `[u16 title_len][title_utf8][content_utf8]` |
-| writer.docs | `_index` | Binary: `[u32 count][u16 name_len][name_utf8]...` |
-| writer.journal | `YYYY-MM-DD` | Raw UTF-8 text (entry content) |
-| writer.journal | `_index` | Newline-separated list of dates |
-| writer.settings | `config` | Binary: `[u8 default_mode][u8 autosave][u8 show_line_numbers]` |
-
----
 
 ## Building
 
-Writer is a Xous app. It builds as part of the [xous-core](https://github.com/betrusted-io/xous-core) workspace.
-
-### Integration
-
-1. Clone into your xous-core apps directory:
-
-   ```bash
-   cd xous-core/apps
-   git clone https://github.com/tbcolby/precursor-writer.git writer
-   ```
-
-2. Add to workspace `Cargo.toml`:
-
-   ```toml
-   "apps/writer",
-   "apps/writer/writer-core",
-   ```
-
-3. Add to `apps/manifest.json`:
-
-   ```json
-   "writer": {
-       "context_name": "Writer",
-       "menu_name": {
-           "appmenu.writer": {
-               "en": "Writer",
-               "en-tts": "Writer"
-           }
-       }
-   }
-   ```
-
-4. Build for Renode emulator:
-
-   ```bash
-   cargo xtask renode-image writer
-   ```
-
-5. Build for hardware:
-
-   ```bash
-   cargo xtask app-image writer
-   ```
-
-### Testing
+Integrate into xous-core with the toolkit, which adds the workspace member and merges `manifest-fragment.json` into `apps/manifest.json`:
 
 ```bash
-# Run writer-core unit tests on host (40 tests)
-cargo test -p writer-core
-
-# Build for Renode emulation
-cargo xtask renode-image writer
+cd xous-dev-toolkit
+bin/integrate --grade /path/to/precursor-writer
+cargo xtask renode-image writer      # from xous-core
 ```
 
----
-
-## Screenshots
-
-*Captured via headless Renode emulation on macOS ARM64. The Precursor display is 336x536 pixels, 1-bit monochrome.*
-
-### Three Modes for Three Kinds of Writing
-
-The mode select screen. Editor, Journal, Typewriter — each one a different answer to the question of what writing is for.
-
-![Mode Select](screenshots/mode_select.png)
-
-### Markdown Editing with Line-Level Syntax Highlighting
-
-The editor in edit mode. Each line is classified by its markdown role and rendered in the corresponding GlyphStyle — headings in Large, code in Monospace, body in Regular. The status bar tracks cursor position, word count, and document name.
-
-![Editor Edit Mode](screenshots/editor_edit.png)
-
-### Preview Mode Renders Your Markdown
-
-Toggle preview with Esc+p. Markdown prefixes are stripped, headings are styled, and the document reads as it would in a rendered context. The same content, presented for reading instead of writing.
-
-![Editor Preview Mode](screenshots/editor_preview.png)
-
-### One Entry Per Day — Dated, Searchable, Private
-
-The journal opens to today's date. The header shows the day of the week. Navigate backward with Esc+[ and forward with Esc+]. Search across all entries with Esc+/. Every entry is encrypted at rest.
-
-![Journal](screenshots/journal.png)
-
-### Forward Only — No Backspace, No Editing, Just Flow
-
-The typewriter mode. There is no cursor to move. There is no text to delete. There is only the next character. The word counter at the bottom is the only metric. When you are done, Esc+d shows a summary and offers to save the session as an editor document.
-
-![Typewriter](screenshots/typewriter.png)
-
-### Export via TCP Push or USB Keyboard Autotype
-
-Two ways to get text off the device, both requiring deliberate action. TCP opens a listener on port 7879 — pull with netcat. USB autotype types the document character-by-character via HID keyboard emulation. Nothing leaves the device unless you choose it.
-
-![Export Menu](screenshots/export_menu.png)
-
----
+Host tests: `cd core && cargo test`.
 
 ## Changelog
 
+### v0.3.0
+
+- F-key commands replace the Esc-prefix commands (the device has no Esc key).
+- UTF-8-safe cursor; monospace editing with a correct caret; soft wrap.
+- Saves through appkit `Store` (no stale tails), versioned JSON records, save errors shown.
+- Deletes and discards ask first; rename can't overwrite another document.
+- Preview scrolls the whole document; fenced code blocks handled.
+- Journal refuses to open with the clock unset; search finds words starting with `q`.
+- Typewriter draft survives leaving the app; arrow keys no longer type glyphs.
+- TCP export requires a one-time code and no longer blocks the app.
+- Built on `precursor-appkit` (framebuffer canvas, focus handling, basis reloads).
+
 ### v0.2.0
 
-- **USB Autotype now functional** — Uses USB HID API to actually type documents
-- **Settings persistence** — Default mode, autosave, line numbers saved to PDDB
-- **Line numbers** — Optional display, toggle with Esc+L
-- **Document rename** — New option in File menu
-- **Journal weekday** — Header shows day of week alongside date
-- **Journal search navigation** — Arrow keys to browse results, Enter to jump
+- USB autotype, settings persistence, line numbers, rename, journal weekday and search navigation.
 
 ### v0.1.0
 
-- Initial release with Editor, Journal, and Typewriter modes
-
----
-
-## Development
----
-
-This app was developed using the methodology described in [xous-dev-toolkit](https://github.com/tbcolby/xous-dev-toolkit) — an LLM-assisted approach to Precursor app development on macOS ARM64.
+- Editor, Journal and Typewriter modes.
 
 ## Author
----
 
-Made by Tyler Colby — [Colby's Data Movers, LLC](https://colbysdatamovers.com)
-
-Contact: [tyler@colbysdatamovers.com](mailto:tyler@colbysdatamovers.com) | [GitHub Issues](https://github.com/tbcolby/precursor-writer/issues)
+Made by Tyler Colby, [Colby's Data Movers, LLC](https://colbysdatamovers.com). Issues: [GitHub](https://github.com/tbcolby/precursor-writer/issues).
 
 ## License
----
 
-Licensed under the Apache License, Version 2.0.
-
-See [LICENSE](LICENSE) for the full text.
+Apache License, Version 2.0. See [LICENSE](LICENSE).

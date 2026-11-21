@@ -1,0 +1,11 @@
+{
+    "writer": {
+        "context_name": "Writer",
+        "menu_name": {
+            "appmenu.writer": {
+                "en": "Writer",
+                "en-tts": "Writer"
+            }
+        }
+    }
+}
