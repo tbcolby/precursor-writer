@@ -154,7 +154,9 @@ pub fn draw<K: Kv>(screen: &Screen, w: &mut Writer<K>) {
             }
         }
         ScreenId::Docs => {
-            if w.docs().is_empty() {
+            if w.docs_unread() {
+                screen.para(top + 8, bottom, GlyphStyle::Regular, "Couldn't read your documents just now. Nothing was changed. Go back and open this again.");
+            } else if w.docs().is_empty() {
                 feather(screen, width / 2 - 24, top + 90);
                 let y = top + 180;
                 let reg = screen.line_height(GlyphStyle::Regular);

@@ -872,3 +872,52 @@ fn a_long_document_scrolls_right() {
     assert_eq!(w.edit_rows().iter().filter(|r| r.cursor.is_some()).count(), 1);
     assert_eq!(w.progress().unwrap().0, text.split_whitespace().count() + 2);
 }
+
+/// Storage that can't answer is not storage with nothing in it.
+#[test]
+fn a_failed_read_never_looks_empty() {
+    // The list of documents fails: no new "Untitled" that could replace the old one.
+    let mut w = w();
+    lib::save_doc(w.kv(), "Untitled", "the real one").unwrap();
+    keys(&mut w, &[Key::Enter]);
+    w.kv().fail = 1;
+    keys(&mut w, &[Key::Char('n')]);
+    assert!(w.docs_unread() && w.docs().is_empty() && !w.status().is_empty());
+    assert_eq!(w.screen(), ScreenId::Docs);
+    keys(&mut w, &[Key::Char('n')]);
+    typ(&mut w, "new");
+    w.on_background();
+    assert!(!w.docs_unread());
+    assert_eq!(lib::load_doc(w.kv(), "Untitled").unwrap().as_deref(), Some("the real one"));
+    assert_eq!(lib::list_docs(w.kv()).unwrap().len(), 2);
+
+    // The words per day fail at the start: what comes since is added to them.
+    let mut days = crate::days::Days::default();
+    days.add(100, 40);
+    let mut kv = MemKv::default();
+    lib::save_days(&mut kv, &days).unwrap();
+    kv.fail = 1000;
+    let mut w = Writer::new(kv);
+    w.kv().fail = 0;
+    w.set_today(Some("2026-12-23".into()));
+    keys(&mut w, &[Key::Enter, Key::Char('n')]);
+    typ(&mut w, "two words");
+    w.on_background();
+    let kept = lib::load_days(w.kv()).unwrap();
+    assert_eq!(kept.on(100), 40);
+    assert_eq!(kept.streak((crate::dates::date_to_epoch_ms("2026-12-23").unwrap() / 86_400_000) as u32), 1);
+}
+
+#[test]
+fn a_draft_or_entry_that_cannot_be_read_is_not_an_empty_page() {
+    let mut w = w();
+    lib::save_draft(w.kv(), "keep me").unwrap();
+    home_to(&mut w, 2);
+    assert_eq!(w.screen(), ScreenId::Typewriter);
+    w.kv().fail = 1000;
+    w.reload();
+    w.kv().fail = 0;
+    assert_eq!(w.screen(), ScreenId::Home);
+    w.on_background();
+    assert_eq!(lib::load_draft(w.kv()).unwrap().as_deref(), Some("keep me"));
+}

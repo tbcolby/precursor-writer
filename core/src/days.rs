@@ -32,6 +32,9 @@ impl Days {
         }
     }
 
+    /// Add the words of `other`, day by day.
+    pub fn join(&mut self, other: &Days) { other.0.iter().for_each(|d| self.add(d.0, i64::from(d.1))) }
+
     pub fn on(&self, day: u32) -> u32 { self.0.iter().find(|d| d.0 == day).map_or(0, |d| d.1) }
 
     /// The last `n` days, today last.

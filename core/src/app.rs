@@ -202,6 +202,10 @@ pub struct Writer<K: Kv> {
     /// Words written per day.
     days: Days,
     days_changed: bool,
+    /// The words per day couldn't be read: `days` has only what came since.
+    days_unread: bool,
+    /// The list of documents couldn't be read, which is not the same as empty.
+    docs_unread: bool,
     /// Words already counted in the document, the journal entry and the draft.
     counted: [usize; 3],
 }
@@ -261,9 +265,11 @@ impl<K: Kv> Writer<K> {
             peeks: Vec::new(),
             days: Days::default(),
             days_changed: false,
+            days_unread: false,
+            docs_unread: false,
             counted: [0; 3],
         };
-        w.days = lib::load_days(&mut w.kv).unwrap_or_default();
+        w.load_days();
         w.refresh_home();
         w
     }
@@ -554,7 +560,7 @@ impl<K: Kv> Writer<K> {
         self.found = None;
         self.peeks.clear();
         if !self.days_changed {
-            self.days = lib::load_days(&mut self.kv).unwrap_or_default();
+            self.load_days();
         }
         self.refresh_docs();
         self.refresh_home();
@@ -575,11 +581,26 @@ impl<K: Kv> Writer<K> {
         if !self.journal.modified && !self.journal_date.is_empty() {
             self.journal = match lib::load_entry(&mut self.kv, &self.journal_date) {
                 Ok(t) => TextBuffer::from_text(&t.unwrap_or_default()),
-                Err(_) => TextBuffer::new(),
+                Err(e) => {
+                    // An empty page here would be saved over the entry.
+                    self.status = format!("Journal: {}", e.message());
+                    self.journal_date.clear();
+                    if self.screen == ScreenId::Journal || (self.screen == ScreenId::Preview && self.preview_return == ScreenId::Journal) {
+                        self.screen = ScreenId::Home;
+                    }
+                    TextBuffer::new()
+                }
             };
         }
         if !self.typewriter.modified && matches!(self.screen, ScreenId::Typewriter | ScreenId::Summary) {
-            self.typewriter = TextBuffer::from_text(&lib::load_draft(&mut self.kv).ok().flatten().unwrap_or_default());
+            self.typewriter = match lib::load_draft(&mut self.kv) {
+                Ok(t) => TextBuffer::from_text(&t.unwrap_or_default()),
+                Err(e) => {
+                    self.status = format!("Draft: {}", e.message());
+                    self.screen = ScreenId::Home;
+                    TextBuffer::new()
+                }
+            };
         }
         self.counted = [self.editor.word_count(), self.journal.word_count(), self.typewriter.word_count()];
         if self.screen == ScreenId::Preview {
@@ -642,7 +663,7 @@ impl<K: Kv> Writer<K> {
 
     fn refresh_home(&mut self) {
         let docs = lib::list_docs(&mut self.kv).map(|d| d.len());
-        let days = lib::journal_dates(&mut self.kv).map(|d| d.len()).unwrap_or(0);
+        let days = lib::journal_dates(&mut self.kv).map(|d| d.len());
         let words = |t: &str| t.split_whitespace().count();
         let journal = match &self.today {
             None => "Set the device's clock first".into(),
@@ -652,23 +673,28 @@ impl<K: Kv> Writer<K> {
                     format!("{}: {} of {goal} words", long_date(d), crate::text::group_thousands(words(&t)))
                 }
                 Ok(Some(t)) => format!("{}: {} so far", long_date(d), count(words(&t), "word")),
-                _ if days == 0 => format!("{}: a good day to start", long_date(d)),
-                _ => format!("{}: not written yet", long_date(d)),
+                Err(e) => e.message(),
+                Ok(None) if days == Ok(0) => format!("{}: a good day to start", long_date(d)),
+                Ok(None) => format!("{}: not written yet", long_date(d)),
             },
         };
         let draft = if self.typewriter.is_blank() {
-            lib::load_draft(&mut self.kv).ok().flatten().map_or(0, |t| words(&t))
+            lib::load_draft(&mut self.kv).map(|t| t.map_or(0, |t| words(&t)))
         } else {
-            self.typewriter.word_count()
+            Ok(self.typewriter.word_count())
         };
         self.home_details = [
             match docs {
                 Ok(0) => "Markdown, with a preview".into(),
                 Ok(n) => format!("{}, in markdown", count(n, "document")),
-                Err(e) => e.message(),
+                Err(_) => "Couldn't read them just now".into(),
             },
             journal,
-            if draft > 0 { format!("{} waiting to go on", count(draft, "word")) } else { "Forward only. No going back to fix it.".into() },
+            match draft {
+                Ok(0) => "Forward only. No going back to fix it.".into(),
+                Ok(n) => format!("{} waiting to go on", count(n, "word")),
+                Err(e) => e.message(),
+            },
             if self.config.autosave { "Saves by itself when you pause" } else { "Saves only when you say so" }.into(),
             "What every key does".into(),
         ];
@@ -676,10 +702,14 @@ impl<K: Kv> Writer<K> {
 
     fn refresh_docs(&mut self) {
         match lib::list_docs(&mut self.kv) {
-            Ok(d) => self.docs = d,
+            Ok(d) => {
+                self.docs = d;
+                self.docs_unread = false;
+            }
             Err(e) => {
                 self.docs.clear();
-                self.status = e.message();
+                self.docs_unread = true;
+                self.status = format!("Couldn't read the list: {}", e.message());
             }
         }
         self.docs_sel = self.docs_sel.min(self.docs.len().saturating_sub(1));
@@ -737,7 +767,23 @@ impl<K: Kv> Writer<K> {
         }
     }
 
+    fn load_days(&mut self) {
+        let read = lib::load_days(&mut self.kv);
+        self.days_unread = read.is_err();
+        self.days = read.unwrap_or_default();
+    }
+
+    /// Is the list of documents empty only because it couldn't be read?
+    pub fn docs_unread(&self) -> bool { self.docs_unread }
+
     fn save_days(&mut self) {
+        if self.days_changed && self.days_unread {
+            // Add what came since to what is there, never put it in its place.
+            let Ok(mut all) = lib::load_days(&mut self.kv) else { return };
+            all.join(&self.days);
+            self.days = all;
+            self.days_unread = false;
+        }
         if self.days_changed && lib::save_days(&mut self.kv, &self.days).is_ok() {
             self.days_changed = false;
         }
@@ -810,6 +856,10 @@ impl<K: Kv> Writer<K> {
 
     fn new_doc(&mut self) {
         self.refresh_docs();
+        if self.docs_unread {
+            // "Untitled" could be there already.
+            return;
+        }
         self.doc_name = lib::next_name(&self.docs, "Untitled");
         self.editor = TextBuffer::new();
         self.counted[0] = 0;
@@ -1310,6 +1360,10 @@ impl<K: Kv> Writer<K> {
         match key {
             Key::Enter | Key::Char('s') => {
                 self.refresh_docs();
+                if self.docs_unread {
+                    // The draft stays; "Freewrite" could be there already.
+                    return Effect::None;
+                }
                 let name = lib::next_name(&self.docs, "Freewrite");
                 let r = lib::save_doc(&mut self.kv, &name, &self.typewriter.text());
                 if self.report(r, "") {
