@@ -79,10 +79,10 @@ mod tests {
     fn arrows_and_pua_are_not_typed() {
         // Audit: arrows inserted literal ←↑→↓ in Typewriter and Rename.
         for c in ['←', '↑', '→', '↓', '\u{F700}', '\u{F728}', '\u{8}', '\r', '\u{11}'] {
-            assert!(!is_typable(c), "{:?}", c);
+            assert!(!is_typable(c), "{c:?}");
         }
         for c in ['a', ' ', 'é', '福', '😊', '∑'] {
-            assert!(is_typable(c), "{:?}", c);
+            assert!(is_typable(c), "{c:?}");
         }
     }
 

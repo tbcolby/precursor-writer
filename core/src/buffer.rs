@@ -509,7 +509,7 @@ mod tests {
         // Audit: str::lines() dropped a trailing empty line per save/load.
         for text in ["a\n\n", "a\n", "\n", "", "x\r\ny"] {
             let b = TextBuffer::from_text(text);
-            assert_eq!(b.text(), text.replace('\r', ""), "{:?}", text);
+            assert_eq!(b.text(), text.replace('\r', ""), "{text:?}");
         }
     }
 
