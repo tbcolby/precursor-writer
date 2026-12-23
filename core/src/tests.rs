@@ -453,6 +453,42 @@ fn find_goes_round_and_replaces() {
     assert_eq!(w.buffer().text(), "Cat one\ncat two\nconcat");
 }
 
+/// The menu and Save did nothing in the preview.
+#[test]
+fn menu_and_save_work_in_the_preview() {
+    let mut w = w();
+    new_doc(&mut w);
+    typ(&mut w, "# A\nhi");
+    keys(&mut w, &[F2, F3]);
+    assert_eq!((w.screen(), w.status()), (ScreenId::Preview, "Saved"));
+    assert_eq!(lib::load_doc(w.kv(), "Untitled").unwrap().as_deref(), Some("# A\nhi"));
+    w.on_key(F1);
+    assert_eq!(w.menu().unwrap().labels()[1], "Edit");
+    keys(&mut w, &[Key::Down, Key::Enter]);
+    assert_eq!(w.screen(), ScreenId::Editor);
+    for (c, screen) in [('s', ScreenId::Preview), ('u', ScreenId::Editor), ('f', ScreenId::Find), ('h', ScreenId::Outline), ('x', ScreenId::Export), ('m', ScreenId::Rename), ('?', ScreenId::Help)] {
+        w.on_key(F2);
+        menu(&mut w, c);
+        assert_eq!(w.screen(), screen, "{c}");
+        w.on_key(F4);
+        if c == 's' || c == 'u' || c == '?' {
+            while w.screen() == ScreenId::Preview {
+                w.on_key(F2);
+            }
+        }
+        if w.confirm().is_some() {
+            w.on_key(F4);
+        }
+        assert_eq!(w.screen(), ScreenId::Editor, "{c}");
+    }
+    keys(&mut w, &[F3, F4, F4]);
+    home_to(&mut w, 1);
+    typ(&mut w, "day");
+    keys(&mut w, &[F2, F1, Key::Enter]);
+    assert_eq!(w.status(), "Saved");
+    assert_eq!(lib::load_entry(w.kv(), "2026-11-20").unwrap().as_deref(), Some("day"));
+}
+
 #[test]
 fn outline_jumps_to_headings() {
     let mut w = w();

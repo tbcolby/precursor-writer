@@ -51,7 +51,7 @@ fn footer_for(w: &Writer<impl Kv>) -> &'static str {
         ScreenId::Home => "Enter open  F1 menu  F4 leave",
         ScreenId::Docs => "Enter open  n new  d delete  F1 menu  F4 back",
         ScreenId::Editor | ScreenId::Journal => "F1 menu  F2 preview  F3 save  F4 back",
-        ScreenId::Preview => "↑↓ scroll  ←→ page  F2/F4 edit",
+        ScreenId::Preview => "↑↓ scroll  ←→ page  F1 menu  F2 edit  F3 save",
         ScreenId::Search => "type  Enter search/open  ↑↓  F4 back",
         ScreenId::Typewriter => "type forward only  F1 menu  F4 finish",
         ScreenId::Summary => "Enter save  d discard  k keep draft  F4 continue",
@@ -73,7 +73,8 @@ fn title_for(w: &Writer<impl Kv>) -> String {
         ScreenId::Editor | ScreenId::Rename | ScreenId::Export | ScreenId::Exporting => {
             format!("{}{star}", truncate_chars(w.doc_name(), 30))
         }
-        ScreenId::Preview => "Preview".into(),
+        ScreenId::Preview if w.preview_of_journal() => format!("{}{star}", w.journal_date()),
+        ScreenId::Preview => format!("{}{star}", truncate_chars(w.doc_name(), 30)),
         ScreenId::Find => "Find and replace".into(),
         ScreenId::Outline => "Go to".into(),
         ScreenId::Journal => {

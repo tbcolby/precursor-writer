@@ -27,7 +27,7 @@ The device has no Escape key, and `∴` opens the system menu without reaching t
 |---|---|
 | F1 | Menu for the current screen (Up/Down and Enter, or the letter beside an item: F1 `u` undoes, F1 `f` finds; F1, F4 or Backspace closes it) |
 | F2 | Preview on/off (editor, journal) |
-| F3 | Save (editor, journal) |
+| F3 | Save (editor, journal, preview) |
 | F4 | Back. In the editor with unsaved changes it asks: `y` save, `n` discard, F4 cancel |
 | Backspace | Delete on text screens; back on lists, settings and help |
 | Arrows | Move the cursor (editing) / choose (lists) / scroll (preview: ←→ page) |

@@ -370,6 +370,8 @@ impl<K: Kv> Writer<K> {
         preview(&self.buffer().text()).into_iter().skip(self.preview_top).collect()
     }
 
+    pub fn preview_of_journal(&self) -> bool { self.preview_return == ScreenId::Journal }
+
     pub fn preview_top(&self) -> usize { self.preview_top }
 
     pub fn help_text(&self) -> &'static str { help(self.help_return) }
@@ -647,6 +649,17 @@ impl<K: Kv> Writer<K> {
         ok
     }
 
+    /// Save what is being edited or previewed.
+    fn save_shown(&mut self) -> bool {
+        let journal = self.screen == ScreenId::Journal
+            || (self.screen == ScreenId::Preview && self.preview_return == ScreenId::Journal);
+        if journal {
+            self.save_journal()
+        } else {
+            self.save_doc()
+        }
+    }
+
     fn save_draft(&mut self) {
         if self.typewriter.modified {
             let r = lib::save_draft(&mut self.kv, &self.typewriter.text());
@@ -721,6 +734,33 @@ impl<K: Kv> Writer<K> {
         if self.found.is_some() {
             items.push(("Replace this one", 'e', MenuAction::ReplaceNext));
         }
+        items
+    }
+
+    fn editor_items(&self) -> Vec<(&'static str, char, MenuAction)> {
+        let mut items = vec![("Save", 's', MenuAction::Save), ("Preview", 'p', MenuAction::Preview)];
+        items.extend([
+            ("Export", 'x', MenuAction::Export),
+            ("Rename", 'm', MenuAction::Rename),
+            ("Delete document", 'd', MenuAction::DeleteCurrent),
+            ("New document", 'n', MenuAction::NewDoc),
+        ]);
+        items.extend(self.edit_items());
+        items.extend([("Go to a heading", 'h', MenuAction::Outline), ("Help", '?', MenuAction::Help)]);
+        items
+    }
+
+    fn journal_items(&self) -> Vec<(&'static str, char, MenuAction)> {
+        let mut items = vec![
+            ("Save", 's', MenuAction::Save),
+            ("Previous day", '[', MenuAction::PrevDay),
+            ("Next day", ']', MenuAction::NextDay),
+            ("Today", 't', MenuAction::Today),
+            ("Search all days", '/', MenuAction::Search),
+            ("Preview", 'p', MenuAction::Preview),
+        ];
+        items.extend(self.edit_items());
+        items.push(("Help", '?', MenuAction::Help));
         items
     }
 
@@ -943,18 +983,7 @@ impl<K: Kv> Writer<K> {
 
     fn editor_key(&mut self, key: Key) -> Effect {
         match key {
-            Key::F(1) => {
-                let mut items = vec![("Save", 's', MenuAction::Save), ("Preview", 'p', MenuAction::Preview)];
-                items.extend([
-                    ("Export", 'x', MenuAction::Export),
-                    ("Rename", 'm', MenuAction::Rename),
-                    ("Delete document", 'd', MenuAction::DeleteCurrent),
-                    ("New document", 'n', MenuAction::NewDoc),
-                ]);
-                items.extend(self.edit_items());
-                items.extend([("Go to a heading", 'h', MenuAction::Outline), ("Help", '?', MenuAction::Help)]);
-                self.open_menu(items);
-            }
+            Key::F(1) => self.open_menu(self.editor_items()),
             Key::F(2) => self.enter_preview(),
             Key::F(3) => {
                 self.save_doc();
@@ -991,6 +1020,17 @@ impl<K: Kv> Writer<K> {
             Key::Down => self.preview_top = (self.preview_top + 1).min(len.saturating_sub(1)),
             Key::Left => self.preview_top = self.preview_top.saturating_sub(10),
             Key::Right | Key::Char(' ') => self.preview_top = (self.preview_top + 10).min(len.saturating_sub(1)),
+            Key::F(1) => {
+                let mut items = if self.preview_return == ScreenId::Journal { self.journal_items() } else { self.editor_items() };
+                // Here the same place in the menu goes the other way.
+                for i in items.iter_mut().filter(|i| i.2 == MenuAction::Preview) {
+                    i.0 = "Edit";
+                }
+                self.open_menu(items);
+            }
+            Key::F(3) => {
+                self.save_shown();
+            }
             Key::F(2) | Key::F(4) | Key::Backspace => self.screen = self.preview_return,
             _ => {}
         }
@@ -999,19 +1039,7 @@ impl<K: Kv> Writer<K> {
 
     fn journal_key(&mut self, key: Key) -> Effect {
         match key {
-            Key::F(1) => {
-                let mut items = vec![
-                    ("Save", 's', MenuAction::Save),
-                    ("Previous day", '[', MenuAction::PrevDay),
-                    ("Next day", ']', MenuAction::NextDay),
-                    ("Today", 't', MenuAction::Today),
-                    ("Search all days", '/', MenuAction::Search),
-                    ("Preview", 'p', MenuAction::Preview),
-                ];
-                items.extend(self.edit_items());
-                items.push(("Help", '?', MenuAction::Help));
-                self.open_menu(items);
-            }
+            Key::F(1) => self.open_menu(self.journal_items()),
             Key::F(2) => self.enter_preview(),
             Key::F(3) => {
                 self.save_journal();
@@ -1227,15 +1255,17 @@ impl<K: Kv> Writer<K> {
     }
 
     fn menu_action(&mut self, action: MenuAction) -> Effect {
+        // From the preview, everything but these happens in the editor.
+        let previewing = self.screen == ScreenId::Preview;
+        if previewing && !matches!(action, MenuAction::Save | MenuAction::Help) {
+            self.screen = self.preview_return;
+        }
         match action {
             MenuAction::Help => self.show_help(),
             MenuAction::Save => {
-                if self.screen == ScreenId::Journal {
-                    self.save_journal();
-                } else {
-                    self.save_doc();
-                }
+                self.save_shown();
             }
+            MenuAction::Preview if previewing => {}
             MenuAction::Preview => self.enter_preview(),
             MenuAction::Export => {
                 self.export_sel = 0;
@@ -1353,6 +1383,9 @@ fn help(screen: ScreenId) -> &'static str {
         }
         ScreenId::Typewriter => {
             "TYPEWRITER\n\nType freely: no backspace,\nno cursor movement.\nThe draft is kept if you leave.\n\nF1  Menu\nF4  Finish (summary)"
+        }
+        ScreenId::Preview => {
+            "PREVIEW\n\nUp/Down  Scroll\nLeft/Right  A page back or on\nF1  Menu\nF2, F4 or Backspace  Edit\nF3  Save"
         }
         _ => {
             "WRITER\n\nDocuments: markdown editor\nJournal: one entry per day\nTypewriter: forward-only\n\nF1  Menu\nF2  Preview (editor, journal)\nF3  Save\nF4  Back\nBackspace  Back on lists"
