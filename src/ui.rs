@@ -2,7 +2,6 @@
 //! caret lands where the text is (0.2 drew it at `byte_col * 8` over a
 //! proportional font).
 
-use core::fmt::Write;
 
 use gam::menu::*;
 use gam::GlyphStyle;
@@ -19,15 +18,7 @@ const CELL_W: isize = 8;
 const GUTTER_PX: isize = writer_core::app::GUTTER as isize * CELL_W;
 
 fn plain_text(screen: &Screen, tl: Point, br: Point, style: GlyphStyle, text: &str) -> isize {
-    let mut tv = TextView::new(screen.gid(), TextBounds::BoundingBox(Rectangle::new(tl, br)));
-    tv.style = style;
-    tv.clear_area = false;
-    tv.draw_border = false;
-    tv.ellipsis = true;
-    tv.margin = Point::new(0, 0);
-    write!(tv.text, "{text}").ok();
-    screen.gam().post_textview(&mut tv).ok();
-    tv.bounds_computed.map(|r| r.br.y - r.tl.y).unwrap_or(br.y - tl.y)
+    screen.text_in(tl, br, style, text)
 }
 
 fn list(screen: &Screen, top: isize, bottom: isize, items: &[String], selected: usize) {
