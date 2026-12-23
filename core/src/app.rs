@@ -107,6 +107,21 @@ pub struct RowView {
     pub kind: LineKind,
 }
 
+/// The day's line on the home screen: `Saturday 16 January`.
+fn long_date(date: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November",
+        "December",
+    ];
+    let month = date.get(5..7).and_then(|m| m.parse::<usize>().ok()).unwrap_or(1);
+    let day = date.get(8..10).unwrap_or("").trim_start_matches('0');
+    format!("{} {day} {}", crate::dates::weekday_of(date), MONTHS[(month.max(1) - 1).min(11)])
+}
+
+fn count(n: usize, one: &str) -> String {
+    format!("{} {one}{}", crate::text::group_thousands(n), if n == 1 { "" } else { "s" })
+}
+
 pub struct Writer<K: Kv> {
     kv: K,
     screen: ScreenId,
@@ -116,6 +131,8 @@ pub struct Writer<K: Kv> {
     /// Settings couldn't be read; don't overwrite them.
     config_locked: bool,
     home_sel: usize,
+    /// What's in each home item, read when the home screen opens.
+    home_details: [String; 5],
     docs: Vec<String>,
     docs_sel: usize,
     settings_sel: usize,
@@ -148,13 +165,14 @@ impl<K: Kv> Writer<K> {
     pub fn new(mut kv: K) -> Self {
         let (config, config_locked, status) = match lib::load_config(&mut kv) {
             Ok(c) => (c, false, String::new()),
-            Err(e) => (Config::default(), true, format!("Settings: {}", e.message())),
+            Err(e) => (Config::default(), e == LibError::Newer, format!("Settings: {}", e.message())),
         };
-        Self {
+        let mut w = Self {
             kv,
             screen: ScreenId::Home,
             help_return: ScreenId::Home,
             preview_return: ScreenId::Editor,
+            home_details: Default::default(),
             home_sel: (config.default_mode as usize).min(2),
             config,
             config_locked,
@@ -181,7 +199,9 @@ impl<K: Kv> Writer<K> {
             rows: 12,
             top: 0,
             preview_top: 0,
-        }
+        };
+        w.refresh_home();
+        w
     }
 
     pub fn kv(&mut self) -> &mut K { &mut self.kv }
@@ -199,6 +219,11 @@ impl<K: Kv> Writer<K> {
     pub fn config(&self) -> Config { self.config }
 
     pub fn home_selected(&self) -> usize { self.home_sel }
+
+    /// Name and a line about what's in it, for each home item.
+    pub fn home_items(&self) -> Vec<(&'static str, &str)> {
+        HOME_ITEMS.iter().zip(&self.home_details).map(|(n, d)| (*n, d.as_str())).collect()
+    }
 
     pub fn docs(&self) -> &[String] { &self.docs }
 
@@ -285,7 +310,12 @@ impl<K: Kv> Writer<K> {
     // ------------------------------------------------------------- inputs
 
     /// Today's date (`YYYY-MM-DD`), or `None` if the clock isn't set.
-    pub fn set_today(&mut self, today: Option<String>) { self.today = today; }
+    pub fn set_today(&mut self, today: Option<String>) {
+        if self.today != today {
+            self.today = today;
+            self.refresh_home();
+        }
+    }
 
     /// Editing area size in monospace cells and rows.
     pub fn set_geometry(&mut self, cols: usize, rows: usize) {
@@ -357,11 +387,12 @@ impl<K: Kv> Writer<K> {
                 self.config_locked = false;
             }
             Err(e) => {
-                self.config_locked = true;
+                self.config_locked = e == LibError::Newer;
                 self.status = format!("Settings: {}", e.message());
             }
         }
         self.refresh_docs();
+        self.refresh_home();
         let editing_doc = matches!(
             self.screen,
             ScreenId::Editor | ScreenId::Rename | ScreenId::Export
@@ -426,6 +457,39 @@ impl<K: Kv> Writer<K> {
     fn set_screen(&mut self, s: ScreenId) {
         self.screen = s;
         self.top = 0;
+        if s == ScreenId::Home {
+            self.refresh_home();
+        }
+    }
+
+    fn refresh_home(&mut self) {
+        let docs = lib::list_docs(&mut self.kv).map(|d| d.len());
+        let days = lib::journal_dates(&mut self.kv).map(|d| d.len()).unwrap_or(0);
+        let words = |t: &str| t.split_whitespace().count();
+        let journal = match &self.today {
+            None => "Set the device's clock first".into(),
+            Some(d) => match lib::load_entry(&mut self.kv, d) {
+                Ok(Some(t)) => format!("{}: {} so far", long_date(d), count(words(&t), "word")),
+                _ if days == 0 => format!("{}: a good day to start", long_date(d)),
+                _ => format!("{}: not written yet", long_date(d)),
+            },
+        };
+        let draft = if self.typewriter.is_blank() {
+            lib::load_draft(&mut self.kv).ok().flatten().map_or(0, |t| words(&t))
+        } else {
+            self.typewriter.word_count()
+        };
+        self.home_details = [
+            match docs {
+                Ok(0) => "Markdown, with a preview".into(),
+                Ok(n) => format!("{}, in markdown", count(n, "document")),
+                Err(e) => e.message(),
+            },
+            journal,
+            if draft > 0 { format!("{} waiting to go on", count(draft, "word")) } else { "Forward only. No going back to fix it.".into() },
+            format!("Autosave is {}", if self.config.autosave { "on" } else { "off" }),
+            "What every key does".into(),
+        ];
     }
 
     fn refresh_docs(&mut self) {
@@ -512,6 +576,8 @@ impl<K: Kv> Writer<K> {
         match lib::load_entry(&mut self.kv, date) {
             Ok(text) => {
                 self.journal = TextBuffer::from_text(&text.unwrap_or_default());
+                // Carry on from where the entry stops.
+                self.journal.set_cursor(usize::MAX, usize::MAX);
                 self.journal_date = date.to_string();
                 self.set_screen(ScreenId::Journal);
                 true
@@ -745,6 +811,12 @@ impl<K: Kv> Writer<K> {
             Key::Enter => self.typewriter.append_newline(),
             Key::Char(c) if is_typable(c) => self.typewriter.append_char(c),
             Key::F(1) => self.open_menu(vec![("Done (summary)", MenuAction::Done), ("Help", MenuAction::Help)]),
+            Key::F(4) if self.typewriter.is_blank() => {
+                // Nothing written: nothing to sum up.
+                let _ = lib::delete_draft(&mut self.kv);
+                self.typewriter = TextBuffer::new();
+                self.set_screen(ScreenId::Home);
+            }
             Key::F(4) => {
                 self.save_draft();
                 self.screen = ScreenId::Summary;
@@ -933,7 +1005,8 @@ impl<K: Kv> Writer<K> {
 
     fn confirm_key(&mut self, key: Key) -> Effect {
         let kind = self.confirm.as_ref().expect("confirm open").kind.clone();
-        let yes = matches!(key, Key::Char('y') | Key::Char('Y') | Key::Enter);
+        // Enter saves, but never deletes: it is too easy to press twice.
+        let yes = matches!(key, Key::Char('y') | Key::Char('Y')) || (key == Key::Enter && kind == ConfirmKind::LeaveEditor);
         let no = matches!(key, Key::Char('n') | Key::Char('N'));
         let cancel = matches!(key, Key::F(4) | Key::Backspace);
         if !(yes || no || cancel) {

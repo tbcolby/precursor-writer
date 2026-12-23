@@ -40,7 +40,7 @@ The device has no Escape key, and `∴` opens the system menu without reaching t
 | Typewriter | F4 | Finish and show the summary |
 | Summary | Enter or `s` / `d` / `k` / F4 | Save as document / discard (asks) / keep draft and go home / keep typing |
 | Rename | type, Enter | Rename (an existing name is refused). F4 cancel |
-| Confirm | `y` or Enter / `n` / F4 | Yes / No / Cancel |
+| Confirm | `y` / `n` / F4 | Yes / No / Cancel. Enter also saves, but never deletes or discards |
 
 ## Storage
 
@@ -54,9 +54,10 @@ The device has no Escape key, and `∴` opens the system menu without reaching t
 | `writer.settings` | `typewriter_draft` | JSON: `version`, text |
 
 - Every write goes through `precursor-appkit`'s `Store`: delete the key in its basis, rewrite, sync. 0.2 wrote over values in place, so a shorter document kept the end of the old one.
-- Saves happen on F3, on leaving a screen (asked or autosaved), and on focus loss only when something changed. A failed save says "Not saved" and keeps the changes marked unsaved.
-- 0.2 binary records (documents, index, settings) and raw-text journal entries still load and are rewritten as JSON the next time they're saved. A record written by a newer version, or one that can't be parsed, isn't opened or overwritten; unreadable settings are used as defaults but not saved over.
+- Saves happen on F3, on leaving a screen (asked or autosaved), and on focus loss only when something changed. A failed save says "Not saved", keeps the changes marked unsaved and puts the last saved copy back.
+- 0.2 binary records (documents, index, settings) and raw-text journal entries still load and are rewritten as JSON the next time they're saved. A record written by a newer version, isn't opened or overwritten. A damaged document, entry or draft opens with whatever text can still be read. The lists of documents and days come from the records themselves, so a damaged `_index` only loses their order.
 - Data is reloaded when a PDDB basis is locked or unlocked. A document with unsaved edits stays open and the status line says so.
+- The home screen shows how many documents there are, whether today is written and whether a draft is waiting.
 - Names: up to 40 characters, no control characters.
 
 ## Limitations

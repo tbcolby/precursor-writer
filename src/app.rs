@@ -44,6 +44,8 @@ impl Kv for PddbKv {
     }
 
     fn delete(&mut self, dict: &str, key: &str) -> Result<(), KvError> { self.store(dict).delete(key).map_err(kv_err) }
+
+    fn keys(&mut self, dict: &str) -> Result<Vec<String>, KvError> { self.store(dict).keys().map_err(kv_err) }
 }
 
 pub struct App {

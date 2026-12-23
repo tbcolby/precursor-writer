@@ -26,10 +26,25 @@ pub struct KvError(pub String);
 /// Whole-value key-value storage.
 pub trait Kv {
     fn get(&mut self, dict: &str, key: &str) -> core::result::Result<Option<Vec<u8>>, KvError>;
-    /// Replace the value completely.
+    /// Replace the value completely. The device's store deletes the old value
+    /// first, so a failed write can lose it: use [`replace`], not this.
     fn put(&mut self, dict: &str, key: &str, value: &[u8]) -> core::result::Result<(), KvError>;
     /// Missing keys are not an error.
     fn delete(&mut self, dict: &str, key: &str) -> core::result::Result<(), KvError>;
+    /// Every key in a dictionary, in any order.
+    fn keys(&mut self, dict: &str) -> core::result::Result<Vec<String>, KvError>;
+}
+
+/// Write a value; if that fails (a full store, say), put the old one back.
+fn replace(kv: &mut impl Kv, dict: &str, key: &str, value: &[u8]) -> Result<()> {
+    let old = kv.get(dict, key)?;
+    kv.put(dict, key, value).map_err(|e| {
+        match old {
+            Some(old) => drop(kv.put(dict, key, &old)),
+            None => drop(kv.delete(dict, key)),
+        }
+        e.into()
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,7 +65,7 @@ impl From<KvError> for LibError {
 impl LibError {
     pub fn message(&self) -> String {
         match self {
-            LibError::Storage(e) => format!("Storage error: {e}"),
+            LibError::Storage(e) => format!("storage is full or failing ({e})"),
             LibError::Unreadable(what) => format!("Can't read {what}"),
             LibError::Newer => "Saved by a newer Writer".into(),
             LibError::NameTaken => "A document with that name exists".into(),
@@ -106,6 +121,40 @@ fn check_version(v: u32) -> Result<()> {
 /// Is this a JSON object (current format) rather than a 0.2 binary record?
 fn is_json(bytes: &[u8]) -> bool { bytes.first() == Some(&b'{') }
 
+/// The writing in a damaged JSON record: the string after `"field":` as far as
+/// it can be read, or failing that the whole record as text. Whatever is left
+/// of someone's writing is worth showing them.
+fn salvage(bytes: &[u8], field: &str) -> String {
+    let raw = String::from_utf8_lossy(bytes);
+    let Some((_, rest)) = raw.split_once(&format!("\"{field}\":\"")) else { return raw.into_owned() };
+    // End at the closing quote, or wherever the record was cut off.
+    let mut end = rest.len();
+    let mut escaped = false;
+    for (i, c) in rest.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => {
+                end = i;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let mut body = &rest[..end];
+    // A cut can fall inside an escape such as \u00e9: drop up to that much.
+    for _ in 0..8 {
+        if let Ok(text) = serde_json::from_str::<String>(&format!("\"{body}\"")) {
+            return text;
+        }
+        match body.char_indices().next_back() {
+            Some((i, _)) => body = &body[..i],
+            None => break,
+        }
+    }
+    rest[..end].replace("\\n", "\n")
+}
+
 // ---- names ----
 
 /// Trim and validate a document name.
@@ -156,27 +205,33 @@ fn legacy_doc(bytes: &[u8]) -> Option<String> {
 
 // ---- lists ----
 
-fn load_list(kv: &mut impl Kv, dict: &str, legacy_newlines: bool) -> Result<Vec<String>> {
+fn load_list(kv: &mut impl Kv, dict: &str) -> Result<Vec<String>> {
     let Some(bytes) = kv.get(dict, INDEX)? else { return Ok(Vec::new()) };
     if is_json(&bytes) {
         let r: ListRecord = serde_json::from_slice(&bytes).map_err(|_| LibError::Unreadable("the index"))?;
         check_version(r.version)?;
         return Ok(r.items);
     }
-    if legacy_newlines {
-        let text = String::from_utf8_lossy(&bytes);
-        return Ok(text.lines().filter(|l| crate::dates::date_to_epoch_ms(l).is_some()).map(String::from).collect());
-    }
     legacy_index(&bytes).ok_or(LibError::Unreadable("the document list"))
 }
 
 fn save_list(kv: &mut impl Kv, dict: &str, items: &[String]) -> Result<()> {
-    Ok(kv.put(dict, INDEX, &json(&ListRecord { version: RECORD_VERSION, items: items.to_vec() }))?)
+    replace(kv, dict, INDEX, &json(&ListRecord { version: RECORD_VERSION, items: items.to_vec() }))
 }
 
 // ---- documents ----
 
-pub fn list_docs(kv: &mut impl Kv) -> Result<Vec<String>> { load_list(kv, DOCS, false) }
+/// The documents that exist. The index only gives their order: it can be
+/// damaged or lost, and that must not hide anyone's writing.
+pub fn list_docs(kv: &mut impl Kv) -> Result<Vec<String>> {
+    let mut stored: Vec<String> = kv.keys(DOCS)?.iter().filter_map(|k| k.strip_prefix("doc_")).map(String::from).collect();
+    stored.sort();
+    let mut names = load_list(kv, DOCS).unwrap_or_default();
+    names.retain(|n| stored.contains(n));
+    stored.retain(|n| !names.contains(n));
+    names.extend(stored);
+    Ok(names)
+}
 
 /// `Ok(None)` if the document doesn't exist.
 pub fn load_doc(kv: &mut impl Kv, name: &str) -> Result<Option<String>> {
@@ -186,6 +241,10 @@ pub fn load_doc(kv: &mut impl Kv, name: &str) -> Result<Option<String>> {
             check_version(r.version)?;
             return Ok(Some(r.content));
         }
+        // A 0.2 record starting with '{' has a zero in its second byte.
+        if bytes.get(1) != Some(&0) {
+            return Ok(Some(salvage(&bytes, "content")));
+        }
     }
     legacy_doc(&bytes).map(Some).ok_or(LibError::Unreadable("the document"))
 }
@@ -193,11 +252,12 @@ pub fn load_doc(kv: &mut impl Kv, name: &str) -> Result<Option<String>> {
 pub fn save_doc(kv: &mut impl Kv, name: &str, content: &str) -> Result<()> {
     let name = validate_name(name)?;
     let rec = DocRecord { version: RECORD_VERSION, title: name.clone(), content: content.to_string() };
-    kv.put(DOCS, &doc_key(&name), &json(&rec))?;
     let mut names = list_docs(kv)?;
+    replace(kv, DOCS, &doc_key(&name), &json(&rec))?;
     if !names.contains(&name) {
         names.push(name);
-        save_list(kv, DOCS, &names)?;
+        // The document is safe; without its index line it's just listed last.
+        save_list(kv, DOCS, &names).ok();
     }
     Ok(())
 }
@@ -206,7 +266,8 @@ pub fn delete_doc(kv: &mut impl Kv, name: &str) -> Result<()> {
     kv.delete(DOCS, &doc_key(name))?;
     let mut names = list_docs(kv)?;
     names.retain(|n| n != name);
-    save_list(kv, DOCS, &names)
+    save_list(kv, DOCS, &names).ok();
+    Ok(())
 }
 
 /// Save `content` under `new` and remove `old`. Refuses an existing name.
@@ -225,7 +286,14 @@ pub fn rename_doc(kv: &mut impl Kv, old: &str, new: &str, content: &str) -> Resu
 
 // ---- journal ----
 
-pub fn journal_dates(kv: &mut impl Kv) -> Result<Vec<String>> { load_list(kv, JOURNAL, true) }
+/// Days with an entry, oldest first. Taken from the entries themselves, so a
+/// damaged index can't hide any.
+pub fn journal_dates(kv: &mut impl Kv) -> Result<Vec<String>> {
+    let mut dates = kv.keys(JOURNAL)?;
+    dates.retain(|d| crate::dates::date_to_epoch_ms(d).is_some());
+    dates.sort();
+    Ok(dates)
+}
 
 pub fn load_entry(kv: &mut impl Kv, date: &str) -> Result<Option<String>> {
     let Some(bytes) = kv.get(JOURNAL, date)? else { return Ok(None) };
@@ -233,6 +301,9 @@ pub fn load_entry(kv: &mut impl Kv, date: &str) -> Result<Option<String>> {
         if let Ok(r) = serde_json::from_slice::<TextRecord>(&bytes) {
             check_version(r.version)?;
             return Ok(Some(r.text));
+        }
+        if bytes.starts_with(b"{\"version\":") {
+            return Ok(Some(salvage(&bytes, "text")));
         }
     }
     // 0.2 stored raw UTF-8; a stale tail may start mid-character, so decode lossily.
@@ -246,15 +317,15 @@ pub fn save_entry(kv: &mut impl Kv, date: &str, text: &str) -> Result<()> {
         kv.delete(JOURNAL, date)?;
         if dates.iter().any(|d| d == date) {
             dates.retain(|d| d != date);
-            save_list(kv, JOURNAL, &dates)?;
+            save_list(kv, JOURNAL, &dates).ok();
         }
         return Ok(());
     }
-    kv.put(JOURNAL, date, &json(&TextRecord { version: RECORD_VERSION, text: text.to_string() }))?;
+    replace(kv, JOURNAL, date, &json(&TextRecord { version: RECORD_VERSION, text: text.to_string() }))?;
     if !dates.iter().any(|d| d == date) {
         dates.push(date.to_string());
         dates.sort();
-        save_list(kv, JOURNAL, &dates)?;
+        save_list(kv, JOURNAL, &dates).ok();
     }
     Ok(())
 }
@@ -300,17 +371,17 @@ pub fn load_config(kv: &mut impl Kv) -> Result<Config> {
     }
 }
 
-pub fn save_config(kv: &mut impl Kv, c: &Config) -> Result<()> { Ok(kv.put(SETTINGS, CONFIG, &json(c))?) }
+pub fn save_config(kv: &mut impl Kv, c: &Config) -> Result<()> { replace(kv, SETTINGS, CONFIG, &json(c)) }
 
 pub fn load_draft(kv: &mut impl Kv) -> Result<Option<String>> {
     let Some(bytes) = kv.get(SETTINGS, DRAFT)? else { return Ok(None) };
-    let r: TextRecord = serde_json::from_slice(&bytes).map_err(|_| LibError::Unreadable("the draft"))?;
+    let Ok(r) = serde_json::from_slice::<TextRecord>(&bytes) else { return Ok(Some(salvage(&bytes, "text"))) };
     check_version(r.version)?;
     Ok(Some(r.text))
 }
 
 pub fn save_draft(kv: &mut impl Kv, text: &str) -> Result<()> {
-    Ok(kv.put(SETTINGS, DRAFT, &json(&TextRecord { version: RECORD_VERSION, text: text.to_string() }))?)
+    replace(kv, SETTINGS, DRAFT, &json(&TextRecord { version: RECORD_VERSION, text: text.to_string() }))
 }
 
 pub fn delete_draft(kv: &mut impl Kv) -> Result<()> { Ok(kv.delete(SETTINGS, DRAFT)?) }
@@ -321,6 +392,9 @@ pub struct MemKv {
     pub map: std::collections::BTreeMap<(String, String), Vec<u8>>,
     /// Make the next N operations fail.
     pub fail: usize,
+    /// Writes that would hold more than this many bytes in all fail, after
+    /// the old value has gone: what a full store does.
+    pub room: Option<usize>,
 }
 
 impl MemKv {
@@ -341,8 +415,17 @@ impl Kv for MemKv {
 
     fn put(&mut self, dict: &str, key: &str, value: &[u8]) -> core::result::Result<(), KvError> {
         self.check()?;
+        self.map.remove(&(dict.to_string(), key.to_string()));
+        if self.room.is_some_and(|r| self.map.values().map(Vec::len).sum::<usize>() + value.len() > r) {
+            return Err(KvError("full".into()));
+        }
         self.map.insert((dict.to_string(), key.to_string()), value.to_vec());
         Ok(())
+    }
+
+    fn keys(&mut self, dict: &str) -> core::result::Result<Vec<String>, KvError> {
+        self.check()?;
+        Ok(self.map.keys().filter(|(d, _)| d == dict).map(|(_, k)| k.clone()).collect())
     }
 
     fn delete(&mut self, dict: &str, key: &str) -> core::result::Result<(), KvError> {
@@ -365,6 +448,64 @@ mod tests {
         save_doc(&mut kv, "Notes", "short").unwrap();
         assert_eq!(load_doc(&mut kv, "Notes").unwrap().as_deref(), Some("short"));
         assert_eq!(list_docs(&mut kv).unwrap(), ["Notes"]);
+    }
+
+    #[test]
+    fn a_full_store_keeps_the_last_saved_copy() {
+        // The device's store deletes before it writes: a save that didn't fit
+        // used to take the previous version with it.
+        let mut kv = MemKv::default();
+        save_doc(&mut kv, "Novel", "chapter one").unwrap();
+        save_entry(&mut kv, "2026-11-20", "today").unwrap();
+        save_draft(&mut kv, "draft").unwrap();
+        kv.room = Some(kv.map.values().map(Vec::len).sum::<usize>() + 5);
+        assert!(save_doc(&mut kv, "Novel", "chapter one and chapter two").is_err());
+        assert!(save_entry(&mut kv, "2026-11-20", "today and more of today").is_err());
+        assert!(save_draft(&mut kv, "draft that has grown").is_err());
+        assert!(save_doc(&mut kv, "Another", "x").is_err());
+        assert_eq!(load_doc(&mut kv, "Novel").unwrap().as_deref(), Some("chapter one"));
+        assert_eq!(load_entry(&mut kv, "2026-11-20").unwrap().as_deref(), Some("today"));
+        assert_eq!(load_draft(&mut kv).unwrap().as_deref(), Some("draft"));
+        assert_eq!(list_docs(&mut kv).unwrap(), ["Novel"]);
+    }
+
+    #[test]
+    fn a_lost_or_damaged_index_hides_nothing() {
+        let mut kv = MemKv::default();
+        for n in ["b", "a"] {
+            save_doc(&mut kv, n, n).unwrap();
+        }
+        save_entry(&mut kv, "2026-11-20", "x").unwrap();
+        assert_eq!(list_docs(&mut kv).unwrap(), ["b", "a"]);
+        for bad in [&b"{\"version\":1,\"items\":[\"b"[..], b"", b"\xff\xff\xff\xff"] {
+            kv.put(DOCS, INDEX, bad).unwrap();
+            kv.put(JOURNAL, INDEX, bad).unwrap();
+            assert_eq!(list_docs(&mut kv).unwrap().len(), 2);
+            assert_eq!(journal_dates(&mut kv).unwrap(), ["2026-11-20"]);
+        }
+        save_doc(&mut kv, "c", "still saves").unwrap();
+        assert_eq!(list_docs(&mut kv).unwrap(), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn damaged_records_give_back_what_is_left() {
+        let mut kv = MemKv::default();
+        let text = format!("caf\u{e9} \"quoted\" \\ tab\t\n{}", "word ".repeat(4000));
+        save_doc(&mut kv, "Long", &text).unwrap();
+        save_entry(&mut kv, "2026-11-20", &text).unwrap();
+        save_draft(&mut kv, &text).unwrap();
+        for ((_, key), v) in kv.map.iter_mut().filter(|((_, k), _)| k != INDEX) {
+            // Cut anywhere, even after a lone backslash: the start survives.
+            let cut = v.iter().position(|&b| b == b'\\').unwrap() + 1;
+            assert_eq!(salvage(&v[..cut], if key == "doc_Long" { "content" } else { "text" }), "caf\u{e9} ");
+            v.truncate(v.len() / 2);
+        }
+        for got in [load_doc(&mut kv, "Long").unwrap(), load_entry(&mut kv, "2026-11-20").unwrap(), load_draft(&mut kv).unwrap()] {
+            let got = got.unwrap();
+            assert!(got.len() > 9000 && text.starts_with(&got), "{:?}", &got[..40]);
+        }
+        kv.put(DOCS, "doc_Long", b"{\"vers scrambled").unwrap();
+        assert_eq!(load_doc(&mut kv, "Long").unwrap().as_deref(), Some("{\"vers scrambled"));
     }
 
     #[test]
@@ -400,6 +541,8 @@ mod tests {
             idx.extend_from_slice(n.as_bytes());
         }
         kv.put(DOCS, INDEX, &idx).unwrap();
+        kv.put(DOCS, "doc_my notes", b"\x01\x00nhi").unwrap();
+        kv.put(DOCS, "doc_a", b"\x01\x00a").unwrap();
         assert_eq!(list_docs(&mut kv).unwrap(), ["a", "my notes"]);
         // 0.2 doc: [u16 title_len][title][content]
         let mut doc = 1u16.to_le_bytes().to_vec();
@@ -411,20 +554,13 @@ mod tests {
         let c = load_config(&mut kv).unwrap();
         assert_eq!((c.default_mode, c.autosave, c.show_line_numbers), (1, false, true));
         // 0.2 journal index: newline-separated dates
+        kv.put(JOURNAL, "2026-01-01", b"x").unwrap();
+        kv.put(JOURNAL, "2026-01-02", b"y").unwrap();
         kv.put(JOURNAL, INDEX, b"2026-01-01\n2026-01-02").unwrap();
         assert_eq!(journal_dates(&mut kv).unwrap().len(), 2);
         // A new save rewrites the index as JSON and keeps old names
         save_doc(&mut kv, "b", "x").unwrap();
         assert_eq!(list_docs(&mut kv).unwrap(), ["a", "my notes", "b"]);
-    }
-
-    #[test]
-    fn unreadable_index_is_reported_not_replaced() {
-        let mut kv = MemKv::default();
-        kv.put(DOCS, INDEX, &[9, 0, 0, 0, 5]).unwrap();
-        assert_eq!(list_docs(&mut kv), Err(LibError::Unreadable("the document list")));
-        assert!(save_doc(&mut kv, "x", "y").is_err(), "must not overwrite the index");
-        assert_eq!(kv.map[&(DOCS.to_string(), INDEX.to_string())], vec![9, 0, 0, 0, 5]);
     }
 
     #[test]

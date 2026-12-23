@@ -92,7 +92,10 @@ pub fn draw<K: Kv>(screen: &Screen, w: &mut Writer<K>) {
 
     // Status line: message, or counts on editing screens.
     let counts = matches!(w.screen(), ScreenId::Editor | ScreenId::Journal | ScreenId::Typewriter)
-        .then(|| format!("{} words", group_thousands(w.buffer().word_count())));
+        .then(|| match w.buffer().word_count() {
+            1 => "1 word".into(),
+            n => format!("{} words", group_thousands(n)),
+        });
     let status = if !w.status().is_empty() { Some(w.status().to_string()) } else { counts };
     if let Some(s) = status {
         bottom -= small + 2;
@@ -101,8 +104,18 @@ pub fn draw<K: Kv>(screen: &Screen, w: &mut Writer<K>) {
 
     match w.screen() {
         ScreenId::Home => {
-            let items: Vec<String> = HOME_ITEMS.iter().map(|s| s.to_string()).collect();
-            list(screen, top, bottom, &items, w.home_selected());
+            let (bold, gap) = (screen.line_height(GlyphStyle::Bold), 12);
+            let row_h = (bold + small + 2 * gap).min((bottom - top) / HOME_ITEMS.len() as isize);
+            for (i, (name, detail)) in w.home_items().iter().enumerate() {
+                let y = top + 4 + i as isize * row_h;
+                let mark = if i == w.home_selected() { "▸ " } else { "  " };
+                plain_text(screen, Point::new(MARGIN + 2, y + gap / 2), Point::new(width - MARGIN, y + gap / 2 + bold), GlyphStyle::Bold, &format!("{mark}{name}"));
+                let y2 = y + gap / 2 + bold + 2;
+                plain_text(screen, Point::new(MARGIN + 18, y2), Point::new(width - MARGIN, y2 + small), GlyphStyle::Small, detail);
+                if i == w.home_selected() {
+                    screen.frame(Point::new(2, y), Point::new(width - 3, y + row_h - 4), 2);
+                }
+            }
         }
         ScreenId::Docs => {
             if w.docs().is_empty() {
@@ -170,8 +183,9 @@ pub fn draw<K: Kv>(screen: &Screen, w: &mut Writer<K>) {
         let items: Vec<String> = menu.labels().iter().map(|s| s.to_string()).collect();
         let reg = screen.line_height(GlyphStyle::Regular) + 4;
         let h = reg * (items.len() as isize) + 12;
-        let tl = Point::new(MARGIN + 20, top + 10);
-        let br = Point::new(width - MARGIN - 20, (top + 10 + h).min(bottom));
+        // `list` always spans the screen, so the box around it does too.
+        let tl = Point::new(0, top + 4);
+        let br = Point::new(width - 1, (top + 4 + h).min(bottom));
         screen.fill(tl, br, PixelColor::Light);
         screen.frame(tl, br, 2);
         list(screen, tl.y + 4, br.y - 4, &items, menu.selected);

@@ -137,9 +137,27 @@ pub fn preview(doc: &str) -> Vec<PreviewLine> {
             _ => None,
         };
         let text = if kind == LineKind::CodeBlock { content.to_string() } else { inline(content) };
-        out.push(PreviewLine { kind, marker, text });
+        // Scrolling goes line by line, so a paragraph taller than the screen
+        // is shown in pieces or its end could never be read.
+        let mut rest = text.as_str();
+        let mut marker = marker;
+        while let Some(cut) = long_paragraph_cut(rest) {
+            out.push(PreviewLine { kind, marker: marker.take(), text: rest[..cut].trim_end().to_string() });
+            rest = &rest[cut..];
+        }
+        out.push(PreviewLine { kind, marker, text: rest.to_string() });
     }
     out
+}
+
+/// Where to break a paragraph too long for one screen: after a sentence if
+/// there is one, else after a word.
+fn long_paragraph_cut(s: &str) -> Option<usize> {
+    const MOST: usize = 800;
+    let limit = s.char_indices().nth(MOST)?.0;
+    let head = &s[..limit];
+    let sentence = head.rfind(". ").map(|i| i + 2).filter(|&i| i > limit / 3);
+    Some(sentence.or_else(|| head.rfind(' ').map(|i| i + 1)).unwrap_or(limit))
 }
 
 /// Strip inline emphasis/code markers and link targets.
@@ -257,6 +275,17 @@ mod tests {
         assert_eq!(inline("snake_case_name"), "snake_case_name");
         assert_eq!(inline("**日本** 😊"), "日本 😊");
         assert_eq!(inline("[broken"), "[broken");
+    }
+
+    #[test]
+    fn a_paragraph_taller_than_the_screen_can_be_scrolled() {
+        let doc = "One short sentence here. ".repeat(200);
+        let p = preview(&doc);
+        assert!(p.len() > 5 && p.iter().all(|l| l.text.chars().count() <= 800));
+        assert!(p.iter().all(|l| l.text.trim_end().ends_with('.')));
+        assert_eq!(p.iter().map(|l| l.text.split_whitespace().count()).sum::<usize>(), 800);
+        assert_eq!(preview(&"\u{798f}".repeat(2000)).iter().map(|l| l.text.chars().count()).sum::<usize>(), 2000);
+        assert_eq!(preview(&format!("- {doc}")).iter().filter(|l| l.marker.is_some()).count(), 1);
     }
 
     #[test]

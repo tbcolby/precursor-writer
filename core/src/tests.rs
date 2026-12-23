@@ -93,6 +93,10 @@ fn every_screen_has_a_back_key() {
     w.on_key(F4);
     assert_eq!(w.screen(), ScreenId::Home);
     home_to(&mut w, 2);
+    w.on_key(F4);
+    assert_eq!(w.screen(), ScreenId::Home, "nothing typed, nothing to sum up");
+    home_to(&mut w, 2);
+    typ(&mut w, "hi");
     keys(&mut w, &[F4, F4]);
     assert_eq!(w.screen(), ScreenId::Typewriter, "summary F4 returns to typing");
     keys(&mut w, &[F4, Key::Char('k')]);
@@ -259,10 +263,7 @@ fn journal_entry_cleared_is_deleted_and_days_navigate() {
     keys(&mut w, &[F1, Key::Down, Key::Down, Key::Enter]);
     assert_eq!(w.journal_date(), "2026-11-20");
     assert_eq!(w.buffer().text(), "today");
-    // clear it and leave
-    for _ in 0..5 {
-        w.on_key(Key::Right);
-    }
+    // clear it and leave (the cursor is after the last word)
     for _ in 0..5 {
         w.on_key(Key::Backspace);
     }
@@ -368,14 +369,54 @@ fn settings_cycle_and_persist() {
 }
 
 #[test]
-fn unreadable_settings_are_not_overwritten() {
+fn newer_settings_are_not_overwritten_but_damaged_ones_are() {
     let mut kv = MemKv::default();
     lib::Kv::put(&mut kv, lib::SETTINGS, "config", b"{bad json").unwrap();
     let mut w = Writer::new(kv);
     assert!(w.status().contains("Settings"));
     home_to(&mut w, 3);
     w.on_key(Key::Enter);
+    assert!(!lib::load_config(w.kv()).unwrap().autosave, "a damaged record can't lock settings for good");
+
+    let mut kv = MemKv::default();
+    let newer = br#"{"version":99,"default_mode":0,"autosave":true,"show_line_numbers":false}"#;
+    lib::Kv::put(&mut kv, lib::SETTINGS, "config", newer).unwrap();
+    let mut w = Writer::new(kv);
+    assert!(w.status().contains("Settings"));
+    home_to(&mut w, 3);
+    w.on_key(Key::Enter);
     assert!(w.status().contains("not saved"));
+}
+
+#[test]
+fn enter_never_deletes() {
+    let mut w = w();
+    new_doc(&mut w);
+    typ(&mut w, "keep me");
+    keys(&mut w, &[F3, F4, Key::Char('d'), Key::Enter, Key::Enter]);
+    assert!(w.confirm().is_some(), "Enter is not an answer to that");
+    w.on_key(Key::Char('n'));
+    assert_eq!(w.docs(), ["Untitled"]);
+}
+
+#[test]
+fn home_says_what_is_inside() {
+    let mut w = w();
+    let details = |w: &Writer<MemKv>| w.home_items().iter().map(|(_, d)| d.to_string()).collect::<Vec<_>>();
+    assert_eq!(details(&w)[1], "Fri 20 November: a good day to start");
+    new_doc(&mut w);
+    typ(&mut w, "x");
+    keys(&mut w, &[F3, F4, F4]);
+    home_to(&mut w, 1);
+    typ(&mut w, "two words");
+    w.on_key(F4);
+    home_to(&mut w, 2);
+    typ(&mut w, "one");
+    keys(&mut w, &[F4, Key::Char('k')]);
+    let d = details(&w);
+    assert_eq!(d[0], "1 document, in markdown");
+    assert_eq!(d[1], "Fri 20 November: 2 words so far");
+    assert_eq!(d[2], "1 word waiting to go on");
 }
 
 #[test]
