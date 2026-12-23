@@ -455,6 +455,8 @@ pub fn load_days(kv: &mut impl Kv) -> Result<Days> {
 }
 
 pub fn save_days(kv: &mut impl Kv, days: &Days) -> Result<()> {
+    // Not over a record from a newer version.
+    load_days(kv)?;
     Ok(kv.put(SETTINGS, DAYS, &json(&DaysRecord { version: RECORD_VERSION, days: days.clone() }))?)
 }
 
