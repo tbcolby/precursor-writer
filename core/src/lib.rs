@@ -5,11 +5,13 @@
 //! * [`markdown`]: line classification and the preview model.
 //! * [`library`]: versioned records for documents, journal, settings, draft.
 //! * [`dates`]: journal dates.
+//! * [`days`]: words written on each day.
 //! * [`app`]: the screen state machine driven by F-keys.
 
 pub mod app;
 pub mod buffer;
 pub mod dates;
+pub mod days;
 pub mod export;
 pub mod library;
 pub mod markdown;

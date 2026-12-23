@@ -109,6 +109,8 @@ pub struct PreviewLine {
     /// Bullet or number to draw before the text (`•`, `3.`).
     pub marker: Option<String>,
     pub text: String,
+    /// The line of the document it comes from.
+    pub line: usize,
 }
 
 /// Render a document for preview. Fence lines are dropped; their contents
@@ -117,13 +119,13 @@ pub struct PreviewLine {
 pub fn preview(doc: &str) -> Vec<PreviewLine> {
     let mut out = Vec::new();
     let mut in_fence = false;
-    for line in doc.split('\n') {
+    for (at, line) in doc.split('\n').enumerate() {
         if line.trim_start().starts_with("```") {
             in_fence = !in_fence;
             continue;
         }
         if in_fence {
-            out.push(PreviewLine { kind: LineKind::CodeBlock, marker: None, text: line.to_string() });
+            out.push(PreviewLine { kind: LineKind::CodeBlock, marker: None, text: line.to_string(), line: at });
             continue;
         }
         let kind = LineKind::classify(line);
@@ -142,10 +144,10 @@ pub fn preview(doc: &str) -> Vec<PreviewLine> {
         let mut rest = text.as_str();
         let mut marker = marker;
         while let Some(cut) = long_paragraph_cut(rest) {
-            out.push(PreviewLine { kind, marker: marker.take(), text: rest[..cut].trim_end().to_string() });
+            out.push(PreviewLine { kind, marker: marker.take(), text: rest[..cut].trim_end().to_string(), line: at });
             rest = &rest[cut..];
         }
-        out.push(PreviewLine { kind, marker, text: rest.to_string() });
+        out.push(PreviewLine { kind, marker, text: rest.to_string(), line: at });
     }
     out
 }

@@ -8,12 +8,15 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::days::Days;
+
 pub const DOCS: &str = "writer.docs";
 pub const JOURNAL: &str = "writer.journal";
 pub const SETTINGS: &str = "writer.settings";
 const INDEX: &str = "_index";
 const CONFIG: &str = "config";
 const DRAFT: &str = "typewriter_draft";
+const DAYS: &str = "days";
 pub const RECORD_VERSION: u32 = 1;
 
 /// Longest document name, in characters (PDDB keys are limited to 94 bytes).
@@ -26,25 +29,14 @@ pub struct KvError(pub String);
 /// Whole-value key-value storage.
 pub trait Kv {
     fn get(&mut self, dict: &str, key: &str) -> core::result::Result<Option<Vec<u8>>, KvError>;
-    /// Replace the value completely. The device's store deletes the old value
-    /// first, so a failed write can lose it: use [`replace`], not this.
+    /// Replace the value completely. When that fails (a full store, say), the
+    /// old value must still be there: the device's store writes the new one
+    /// next to it first.
     fn put(&mut self, dict: &str, key: &str, value: &[u8]) -> core::result::Result<(), KvError>;
     /// Missing keys are not an error.
     fn delete(&mut self, dict: &str, key: &str) -> core::result::Result<(), KvError>;
     /// Every key in a dictionary, in any order.
     fn keys(&mut self, dict: &str) -> core::result::Result<Vec<String>, KvError>;
-}
-
-/// Write a value; if that fails (a full store, say), put the old one back.
-fn replace(kv: &mut impl Kv, dict: &str, key: &str, value: &[u8]) -> Result<()> {
-    let old = kv.get(dict, key)?;
-    kv.put(dict, key, value).map_err(|e| {
-        match old {
-            Some(old) => drop(kv.put(dict, key, &old)),
-            None => drop(kv.delete(dict, key)),
-        }
-        e.into()
-    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,23 +78,54 @@ pub struct Config {
     /// Words to write; 0 = no goal. Missing in records before 0.4.
     #[serde(default)]
     pub goal: u32,
+    /// Nothing on the screen but the text. Missing in records before 0.5.
+    #[serde(default)]
+    pub plain: bool,
 }
 
 impl Default for Config {
-    fn default() -> Self { Self { version: RECORD_VERSION, default_mode: 0, autosave: true, show_line_numbers: false, goal: 0 } }
+    fn default() -> Self { Self { version: RECORD_VERSION, default_mode: 0, autosave: true, show_line_numbers: false, goal: 0, plain: false } }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct DocRecord {
     version: u32,
-    title: String,
     content: String,
 }
 
-#[derive(Serialize, Deserialize)]
+/// The same, borrowed: a long text needn't be copied to be saved.
+#[derive(Serialize)]
+struct DocOut<'a> {
+    version: u32,
+    title: &'a str,
+    content: &'a str,
+}
+
+#[derive(Deserialize)]
 struct TextRecord {
     version: u32,
     text: String,
+}
+
+#[derive(Serialize)]
+struct TextOut<'a> {
+    version: u32,
+    text: &'a str,
+}
+
+fn text_json(text: &str) -> Vec<u8> { long_json(&TextOut { version: RECORD_VERSION, text }, text.len()) }
+
+/// JSON around a text of `len` bytes, without growing (and copying) on the way.
+fn long_json<T: Serialize>(v: &T, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len + len / 16 + 200);
+    serde_json::to_writer(&mut out, v).expect("plain structs always serialize");
+    out
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct DaysRecord {
+    version: u32,
+    days: Days,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -219,7 +242,7 @@ fn load_list(kv: &mut impl Kv, dict: &str) -> Result<Vec<String>> {
 }
 
 fn save_list(kv: &mut impl Kv, dict: &str, items: &[String]) -> Result<()> {
-    replace(kv, dict, INDEX, &json(&ListRecord { version: RECORD_VERSION, items: items.to_vec() }))
+    Ok(kv.put(dict, INDEX, &json(&ListRecord { version: RECORD_VERSION, items: items.to_vec() }))?)
 }
 
 // ---- documents ----
@@ -254,15 +277,25 @@ pub fn load_doc(kv: &mut impl Kv, name: &str) -> Result<Option<String>> {
 
 pub fn save_doc(kv: &mut impl Kv, name: &str, content: &str) -> Result<()> {
     let name = validate_name(name)?;
-    let rec = DocRecord { version: RECORD_VERSION, title: name.clone(), content: content.to_string() };
     let mut names = list_docs(kv)?;
-    replace(kv, DOCS, &doc_key(&name), &json(&rec))?;
+    let rec = DocOut { version: RECORD_VERSION, title: &name, content };
+    kv.put(DOCS, &doc_key(&name), &long_json(&rec, content.len()))?;
     if !names.contains(&name) {
         names.push(name);
         // The document is safe; without its index line it's just listed last.
         save_list(kv, DOCS, &names).ok();
     }
     Ok(())
+}
+
+/// List `name` first from now on: it was the last one worked on.
+pub fn doc_to_front(kv: &mut impl Kv, name: &str) -> Result<()> {
+    let mut names = list_docs(kv)?;
+    match names.iter().position(|n| n == name) {
+        None | Some(0) => return Ok(()),
+        Some(i) => names[..=i].rotate_right(1),
+    }
+    save_list(kv, DOCS, &names)
 }
 
 pub fn delete_doc(kv: &mut impl Kv, name: &str) -> Result<()> {
@@ -324,7 +357,7 @@ pub fn save_entry(kv: &mut impl Kv, date: &str, text: &str) -> Result<()> {
         }
         return Ok(());
     }
-    replace(kv, JOURNAL, date, &json(&TextRecord { version: RECORD_VERSION, text: text.to_string() }))?;
+    kv.put(JOURNAL, date, &text_json(text))?;
     if !dates.iter().any(|d| d == date) {
         dates.push(date.to_string());
         dates.sort();
@@ -333,22 +366,56 @@ pub fn save_entry(kv: &mut impl Kv, date: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// A line that matched: the document or day it is in, the line, and its number.
+pub type Hit = (String, String, usize);
+
+/// Lines of `text` with `lowercase` in them, whatever the case, until there are `limit` hits.
+fn search_text(place: &str, text: &str, lowercase: &str, limit: usize, hits: &mut Vec<Hit>) {
+    let found = text.split('\n').enumerate().filter(|(_, l)| l.to_lowercase().contains(lowercase));
+    hits.extend(found.take(limit - hits.len()).map(|(i, l)| (place.to_string(), around(l, lowercase), i)));
+}
+
+/// A line from a little before the first match, so that the match is seen.
+fn around(line: &str, lowercase: &str) -> String {
+    let line = line.trim();
+    let at = line.char_indices().position(|(i, _)| line[i..].to_lowercase().starts_with(lowercase)).unwrap_or(0);
+    if at < 24 {
+        return line.chars().take(120).collect();
+    }
+    // From the start of a word.
+    let start = line.char_indices().nth(at - 16).map_or(0, |(i, _)| i);
+    let start = line[start..].find(' ').map_or(start, |i| start + i + 1);
+    format!("\u{2026}{}", line[start..].chars().take(120).collect::<String>())
+}
+
 /// Case-insensitive search, newest entries first; every matching line, up to `limit`.
-pub fn search_journal(kv: &mut impl Kv, query: &str, limit: usize) -> Result<Vec<(String, String)>> {
+pub fn search_journal(kv: &mut impl Kv, query: &str, limit: usize) -> Result<Vec<Hit>> {
     let q = query.to_lowercase();
     let mut hits = Vec::new();
-    if q.is_empty() {
-        return Ok(hits);
+    for date in journal_dates(kv)?.iter().rev().take_while(|_| !q.is_empty()) {
+        if hits.len() >= limit {
+            break;
+        }
+        if let Ok(Some(text)) = load_entry(kv, date) {
+            search_text(date, &text, &q, limit, &mut hits);
+        }
     }
-    let mut dates = journal_dates(kv)?;
-    dates.reverse();
-    for date in dates {
-        let Ok(Some(text)) = load_entry(kv, &date) else { continue };
-        for line in text.split('\n').filter(|l| l.to_lowercase().contains(&q)) {
-            hits.push((date.clone(), line.to_string()));
-            if hits.len() >= limit {
-                return Ok(hits);
-            }
+    Ok(hits)
+}
+
+/// The same in every document, by name too.
+pub fn search_docs(kv: &mut impl Kv, query: &str, limit: usize) -> Result<Vec<Hit>> {
+    let q = query.to_lowercase();
+    let mut hits = Vec::new();
+    for name in list_docs(kv)?.iter().take_while(|_| !q.is_empty()) {
+        if hits.len() >= limit {
+            break;
+        }
+        let Ok(Some(text)) = load_doc(kv, name) else { continue };
+        let before = hits.len();
+        search_text(name, &text, &q, limit, &mut hits);
+        if hits.len() == before && before < limit && name.to_lowercase().contains(&q) {
+            hits.push((name.clone(), text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").to_string(), 0));
         }
     }
     Ok(hits)
@@ -370,12 +437,26 @@ pub fn load_config(kv: &mut impl Kv) -> Result<Config> {
             autosave: *autosave != 0,
             show_line_numbers: *lines != 0,
             goal: 0,
+            plain: false,
         }),
         _ => Err(LibError::Unreadable("settings")),
     }
 }
 
-pub fn save_config(kv: &mut impl Kv, c: &Config) -> Result<()> { replace(kv, SETTINGS, CONFIG, &json(c)) }
+pub fn save_config(kv: &mut impl Kv, c: &Config) -> Result<()> { Ok(kv.put(SETTINGS, CONFIG, &json(c))?) }
+
+/// Words per day. Damaged data counts as none: it is only a tally.
+pub fn load_days(kv: &mut impl Kv) -> Result<Days> {
+    let Some(bytes) = kv.get(SETTINGS, DAYS)? else { return Ok(Days::default()) };
+    let mut r: DaysRecord = serde_json::from_slice(&bytes).unwrap_or_default();
+    check_version(r.version)?;
+    r.days.tidy();
+    Ok(r.days)
+}
+
+pub fn save_days(kv: &mut impl Kv, days: &Days) -> Result<()> {
+    Ok(kv.put(SETTINGS, DAYS, &json(&DaysRecord { version: RECORD_VERSION, days: days.clone() }))?)
+}
 
 pub fn load_draft(kv: &mut impl Kv) -> Result<Option<String>> {
     let Some(bytes) = kv.get(SETTINGS, DRAFT)? else { return Ok(None) };
@@ -385,7 +466,7 @@ pub fn load_draft(kv: &mut impl Kv) -> Result<Option<String>> {
 }
 
 pub fn save_draft(kv: &mut impl Kv, text: &str) -> Result<()> {
-    replace(kv, SETTINGS, DRAFT, &json(&TextRecord { version: RECORD_VERSION, text: text.to_string() }))
+    Ok(kv.put(SETTINGS, DRAFT, &text_json(text))?)
 }
 
 pub fn delete_draft(kv: &mut impl Kv) -> Result<()> { Ok(kv.delete(SETTINGS, DRAFT)?) }
@@ -396,8 +477,8 @@ pub struct MemKv {
     pub map: std::collections::BTreeMap<(String, String), Vec<u8>>,
     /// Make the next N operations fail.
     pub fail: usize,
-    /// Writes that would hold more than this many bytes in all fail, after
-    /// the old value has gone: what a full store does.
+    /// Writes fail that would hold more than this many bytes in all, the old
+    /// value included: what a full store does.
     pub room: Option<usize>,
 }
 
@@ -419,7 +500,6 @@ impl Kv for MemKv {
 
     fn put(&mut self, dict: &str, key: &str, value: &[u8]) -> core::result::Result<(), KvError> {
         self.check()?;
-        self.map.remove(&(dict.to_string(), key.to_string()));
         if self.room.is_some_and(|r| self.map.values().map(Vec::len).sum::<usize>() + value.len() > r) {
             return Err(KvError("full".into()));
         }
@@ -456,8 +536,7 @@ mod tests {
 
     #[test]
     fn a_full_store_keeps_the_last_saved_copy() {
-        // The device's store deletes before it writes: a save that didn't fit
-        // used to take the previous version with it.
+        // A save that didn't fit used to take the previous version with it.
         let mut kv = MemKv::default();
         save_doc(&mut kv, "Novel", "chapter one").unwrap();
         save_entry(&mut kv, "2026-11-20", "today").unwrap();
@@ -610,6 +689,9 @@ mod tests {
         assert_eq!(hits[0].0, "2026-01-02");
         assert_eq!(search_journal(&mut kv, "apple", 2).unwrap().len(), 2);
         assert!(search_journal(&mut kv, "", 10).unwrap().is_empty());
+        let long = format!("{}found it \u{e9}{}", "\u{e9}t\u{e9} ".repeat(20), "x".repeat(200));
+        assert!(around(&long, "found").starts_with("\u{2026}\u{e9}t\u{e9} ") && around(&long, "found").contains("found it"));
+        assert!(!around(&long, "nowhere").is_empty());
     }
 
     #[test]

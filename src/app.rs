@@ -1,6 +1,7 @@
 //! Glue: PDDB-backed `Kv`, clock, exports and drawing around `writer-core`.
 
 use precursor_appkit::keys::Key;
+use precursor_appkit::pump::Pump;
 use precursor_appkit::rng::Trng;
 use precursor_appkit::screen::Screen;
 use precursor_appkit::store::Store;
@@ -55,15 +56,58 @@ pub struct App {
     clock: llio::LocalTime,
     export: Option<TcpExport>,
     self_cid: xous::CID,
+    /// Ticks while something waits for a pause in the typing.
+    pump: Option<Pump>,
+    ticking: bool,
+    /// Ticks since the last key.
+    quiet: u32,
 }
+
+/// Time between ticks.
+pub const TICK_MS: usize = 400;
+/// Saved after this many ticks without a key...
+const SAVE_AFTER: u32 = 8;
+/// ... and one more for each of these many bytes: a long text takes a while
+/// to save (2 s for 30 KB), and nobody wants to run into that.
+const BYTES_A_TICK: usize = 2048;
 
 impl App {
     pub fn new(xns: &xous_names::XousNames, screen: Screen, kv: PddbKv, self_cid: xous::CID) -> Self {
         let trng = Trng::new(xns).ok();
-        let mut app = Self { screen, writer: Writer::new(kv), trng, clock: llio::LocalTime::new(), export: None, self_cid };
+        let mut app = Self { screen, writer: Writer::new(kv), trng, clock: llio::LocalTime::new(), export: None, self_cid, pump: None, ticking: false, quiet: 0 };
         app.update_clock();
         app.draw();
         app
+    }
+
+    /// With a pump, looking at a document in the list and saving wait for a
+    /// pause. Without one, the first happens at once and the second on leaving.
+    pub fn attach_pump(&mut self, pump: Pump) { self.pump = Some(pump); }
+
+    /// Tick only while there is something to wait for.
+    fn update_pump(&mut self) {
+        let want = self.writer.waiting();
+        match &self.pump {
+            Some(p) if want && !self.ticking => p.run(),
+            Some(p) if !want && self.ticking => p.stop(),
+            None => self.writer.look(),
+            _ => {}
+        }
+        self.ticking = want && self.pump.is_some();
+    }
+
+    /// Returns true if the screen changed.
+    pub fn tick(&mut self) -> bool {
+        self.quiet += 1;
+        let looked = self.writer.docs_peek().is_none();
+        self.writer.look();
+        let save = self.quiet >= SAVE_AFTER + (self.writer.buffer().byte_count() / BYTES_A_TICK) as u32;
+        if save {
+            self.quiet = 0;
+            self.writer.save_quietly();
+        }
+        self.update_pump();
+        looked || save
     }
 
     pub fn screen(&self) -> &Screen { &self.screen }
@@ -76,7 +120,10 @@ impl App {
     /// Returns true when the app should hand focus back.
     pub fn on_key(&mut self, key: Key) -> bool {
         self.update_clock();
-        match self.writer.on_key(key) {
+        self.quiet = 0;
+        let effect = self.writer.on_key(key);
+        self.update_pump();
+        match effect {
             Effect::None => false,
             Effect::Leave => {
                 self.writer.on_background();
@@ -126,10 +173,17 @@ impl App {
     pub fn on_foreground(&mut self) {
         self.screen.refresh_size();
         self.update_clock();
+        self.update_pump();
         self.draw();
     }
 
-    pub fn on_background(&mut self) { self.writer.on_background(); }
+    pub fn on_background(&mut self) {
+        self.writer.on_background();
+        if let Some(p) = &self.pump {
+            p.stop();
+        }
+        self.ticking = false;
+    }
 
     pub fn reload(&mut self) { self.writer.reload(); }
 

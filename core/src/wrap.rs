@@ -21,17 +21,15 @@ pub fn wrap_line(text: &str, width: usize) -> Vec<(usize, usize)> {
     let mut start = 0;
     loop {
         let rest = &text[start..];
-        if cells(rest) <= width {
-            out.push((start, text.len()));
-            return out;
-        }
         // Find the hard limit and the last space within it.
         let mut used = 0;
         let mut limit = start;
         let mut last_space = None;
+        let mut fits = true;
         for (i, c) in rest.char_indices() {
             let w = cell_width(c);
             if used + w > width {
+                fits = false;
                 break;
             }
             used += w;
@@ -39,6 +37,10 @@ pub fn wrap_line(text: &str, width: usize) -> Vec<(usize, usize)> {
             if c == ' ' {
                 last_space = Some(start + i + 1);
             }
+        }
+        if fits {
+            out.push((start, text.len()));
+            return out;
         }
         if limit == start {
             // A single char wider than the row: take it anyway.
@@ -82,25 +84,49 @@ pub fn cursor_position(rows: &[Row], lines: &[String], c: Cursor) -> (usize, usi
     (0, 0)
 }
 
+/// Where the cursor is, like [`cursor_position`] but without laying out the
+/// whole text: only its own line is wrapped, the others are counted.
+pub fn position(buf: &TextBuffer, width: usize) -> (usize, usize) {
+    let c = buf.cursor();
+    let above: usize = (0..c.line).map(|i| buf.rows_of(i, width)).sum();
+    let text = &buf.lines()[c.line];
+    let rows = wrap_line(text, width);
+    let i = rows.iter().position(|&(a, b)| c.col >= a && c.col < b).unwrap_or(rows.len() - 1);
+    (above + i, cells(&text[rows[i].0..c.col]))
+}
+
+/// Up to `n` rows from row `top` on.
+pub fn window(buf: &TextBuffer, width: usize, top: usize, n: usize) -> Vec<Row> {
+    let mut out = Vec::with_capacity(n);
+    let mut row = 0;
+    for (line, text) in buf.lines().iter().enumerate() {
+        let here = buf.rows_of(line, width);
+        if row + here > top {
+            for (start, end) in wrap_line(text, width).into_iter().skip(top.saturating_sub(row)) {
+                if out.len() == n {
+                    return out;
+                }
+                out.push(Row { line, start, end });
+            }
+        }
+        row += here;
+    }
+    out
+}
+
+/// Rows of the whole text.
+pub fn total(buf: &TextBuffer, width: usize) -> usize { (0..buf.line_count()).map(|i| buf.rows_of(i, width)).sum() }
+
 /// Move the cursor one visual row up (`-1`) or down (`+1`), keeping its cell column.
 pub fn move_vertical(buf: &mut TextBuffer, width: usize, dir: i32) {
-    let rows = layout(buf.lines(), width);
-    let (row, cell) = cursor_position(&rows, buf.lines(), buf.cursor());
-    let target = if dir < 0 {
-        match row.checked_sub(1) {
-            Some(r) => r,
-            None => return,
-        }
-    } else if row + 1 < rows.len() {
-        row + 1
-    } else {
-        return;
-    };
-    let r = rows[target];
+    let (row, cell) = position(buf, width);
+    let Some(target) = (if dir < 0 { row.checked_sub(1) } else { Some(row + 1) }) else { return };
+    let rows = window(buf, width, target, 2);
+    let Some(&r) = rows.first() else { return };
     let text = &buf.lines()[r.line][r.start..r.end];
     let mut col = r.start + byte_at_cell(text, cell);
     // Landing exactly on a wrap point would put the cursor on the next row.
-    let last_of_line = rows.get(target + 1).map(|n| n.line != r.line).unwrap_or(true);
+    let last_of_line = rows.get(1).map(|n| n.line != r.line).unwrap_or(true);
     if col == r.end && !last_of_line && r.end > r.start {
         let t = &buf.lines()[r.line];
         col = t[..r.end].char_indices().next_back().map(|(i, _)| i).unwrap_or(r.start);
@@ -109,12 +135,14 @@ pub fn move_vertical(buf: &mut TextBuffer, width: usize, dir: i32) {
 }
 
 /// First visible row so that `cursor_row` is on screen, given the old top.
+/// Going down it moves by a third of the screen, so that writing at the bottom
+/// doesn't redraw every row at every new one.
 pub fn scroll_to(top: usize, cursor_row: usize, visible: usize) -> usize {
     let visible = visible.max(1);
     if cursor_row < top {
         cursor_row
     } else if cursor_row >= top + visible {
-        cursor_row + 1 - visible
+        cursor_row + 1 - visible + (visible / 3)
     } else {
         top
     }
@@ -197,8 +225,41 @@ mod tests {
     }
 
     #[test]
+    fn counting_lines_agrees_with_laying_out() {
+        let mut x = 7u32;
+        let mut next = move |n: usize| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (x >> 8) as usize % n
+        };
+        let mut b = TextBuffer::from_text("one two three\n\n\u{798f}\u{798f}\u{798f} four five six seven\nend");
+        let mut width = 7;
+        for _ in 0..3000 {
+            match next(12) {
+                0 => b.newline(),
+                1..=3 => b.delete_back(),
+                4 => { b.undo(); }
+                5 => { b.redo(); }
+                6 => { let (l, c) = (next(20), next(40)); b.set_cursor(l, c) }
+                7 => width = 3 + next(9),
+                8 => { let f = b.find_all("e"); b.replace_all(&f, "ee\n"); }
+                9 if b.char_count() > 400 => b = TextBuffer::from_text("a b c"),
+                _ => b.insert_char(['a', ' ', '\u{798f}', 'e'][next(4)]),
+            }
+            if next(3) > 0 {
+                b.measure(width);
+            }
+            let rows = layout(b.lines(), width);
+            assert_eq!(position(&b, width), cursor_position(&rows, b.lines(), b.cursor()));
+            assert_eq!(total(&b, width), rows.len());
+            let top = next(rows.len());
+            assert_eq!(window(&b, width, top, 5), rows[top..(top + 5).min(rows.len())]);
+            assert_eq!(b.word_count(), b.lines().iter().flat_map(|l| l.split_whitespace()).count());
+        }
+    }
+
+    #[test]
     fn scrolling() {
-        assert_eq!(scroll_to(0, 5, 3), 3);
+        assert_eq!(scroll_to(0, 5, 3), 4, "a third of the screen to write on");
         assert_eq!(scroll_to(4, 2, 3), 2);
         assert_eq!(scroll_to(2, 3, 3), 2);
     }

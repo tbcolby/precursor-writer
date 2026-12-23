@@ -23,6 +23,18 @@ pub struct TextBuffer {
     undone: Vec<Step>,
     /// Steps of the same group may be joined, or belong together.
     group: u32,
+    /// For each line, what it measures when wrapped, so that a key press only
+    /// has to look at the line it changed.
+    sizes: Vec<Size>,
+    /// The width the rows were counted for.
+    wrapped_at: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Size {
+    /// Rows on the screen; 0 = not counted yet.
+    rows: u32,
+    words: u32,
 }
 
 /// One change, enough to take it back or do it again.
@@ -54,7 +66,27 @@ impl TextBuffer {
     /// Split on `'\n'` (not `lines()`, which drops a trailing empty line).
     pub fn from_text(text: &str) -> Self {
         let lines: Vec<String> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).to_string()).collect();
-        Self { lines, cursor: Cursor::default(), modified: false, done: Vec::new(), undone: Vec::new(), group: 0 }
+        let sizes = vec![Size::default(); lines.len()];
+        Self { lines, cursor: Cursor::default(), modified: false, done: Vec::new(), undone: Vec::new(), group: 0, sizes, wrapped_at: 0 }
+    }
+
+    /// Count the rows and words of every line that changed since last time.
+    pub fn measure(&mut self, width: usize) {
+        if width != self.wrapped_at {
+            self.wrapped_at = width;
+            self.sizes.iter_mut().for_each(|s| s.rows = 0);
+        }
+        for (s, text) in self.sizes.iter_mut().zip(&self.lines).filter(|(s, _)| s.rows == 0) {
+            *s = Size { rows: crate::wrap::wrap_line(text, width).len() as u32, words: text.split_whitespace().count() as u32 };
+        }
+    }
+
+    /// Rows line `i` takes when wrapped at `width`.
+    pub fn rows_of(&self, i: usize, width: usize) -> usize {
+        match self.sizes[i].rows {
+            n if n > 0 && width == self.wrapped_at => n as usize,
+            _ => crate::wrap::wrap_line(&self.lines[i], width).len(),
+        }
     }
 
     pub fn lines(&self) -> &[String] { &self.lines }
@@ -172,13 +204,16 @@ impl TextBuffer {
         } else {
             let first = self.lines[from.line].split_off(from.col);
             let rest: Vec<String> = self.lines.drain(from.line + 1..=to.line).collect();
+            self.sizes.drain(from.line + 1..=to.line);
             format!("{first}\n{}", rest.join("\n"))
         };
         let mut at = from.line;
+        self.sizes[at] = Size::default();
         for (n, part) in with.split('\n').enumerate() {
             if n > 0 {
                 at += 1;
                 self.lines.insert(at, String::new());
+                self.sizes.insert(at, Size::default());
             }
             self.lines[at].push_str(part);
         }
@@ -286,14 +321,31 @@ impl TextBuffer {
 
     pub fn text(&self) -> String { self.lines.join("\n") }
 
+    /// Take back everything there is to take back.
+    pub fn undo_all(&mut self) -> bool {
+        let mut any = false;
+        while self.undo() {
+            any = true;
+        }
+        any
+    }
+
     pub fn line_count(&self) -> usize { self.lines.len() }
 
-    pub fn word_count(&self) -> usize { self.lines.iter().flat_map(|l| l.split_whitespace()).count() }
+    pub fn word_count(&self) -> usize {
+        self.sizes
+            .iter()
+            .zip(&self.lines)
+            .map(|(s, l)| if s.rows > 0 { s.words as usize } else { l.split_whitespace().count() })
+            .sum()
+    }
 
     /// Characters (not bytes), counting each line break as one.
     pub fn char_count(&self) -> usize {
         self.lines.iter().map(|l| l.chars().count()).sum::<usize>() + self.lines.len() - 1
     }
+
+    pub fn byte_count(&self) -> usize { self.lines.iter().map(|l| l.len() + 1).sum::<usize>() - 1 }
 
     pub fn is_blank(&self) -> bool { self.lines.iter().all(|l| l.trim().is_empty()) }
 
@@ -301,12 +353,14 @@ impl TextBuffer {
     pub fn append_char(&mut self, ch: char) {
         let last = self.lines.len() - 1;
         self.lines[last].push(ch);
+        self.sizes[last] = Size::default();
         self.cursor = Cursor { line: last, col: self.lines[last].len() };
         self.modified = true;
     }
 
     pub fn append_newline(&mut self) {
         self.lines.push(String::new());
+        self.sizes.push(Size::default());
         self.cursor = Cursor { line: self.lines.len() - 1, col: 0 };
         self.modified = true;
     }

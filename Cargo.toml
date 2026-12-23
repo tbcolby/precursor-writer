@@ -1,6 +1,6 @@
 [package]
 name = "writer"
-version = "0.3.0"
+version = "0.5.0"
 authors = ["Tyler Colby"]
 edition = "2021"
 description = "Writing suite for Precursor: markdown editor, daily journal and typewriter mode"

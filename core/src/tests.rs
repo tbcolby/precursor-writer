@@ -187,7 +187,10 @@ fn rename_refuses_existing_name() {
 
 #[test]
 fn leaving_modified_editor_asks() {
-    let mut w = w();
+    // Only when it doesn't save by itself.
+    let mut kv = MemKv::default();
+    lib::save_config(&mut kv, &lib::Config { autosave: false, ..lib::Config::default() }).unwrap();
+    let mut w = Writer::new(kv);
     new_doc(&mut w);
     typ(&mut w, "draft");
     w.on_key(F4);
@@ -227,6 +230,14 @@ fn preview_scrolls() {
         typ(&mut w, &format!("line {i}\n"));
     }
     w.on_key(F2);
+    assert_eq!(w.preview_top(), 19, "opens where the cursor is, with some lines before it");
+    w.on_key(F2);
+    assert_eq!(w.buffer().cursor().line, 30, "looking doesn't move the cursor");
+    for _ in 0..30 {
+        w.on_key(Key::Up);
+    }
+    w.on_key(F2);
+    w.set_preview_shown(11);
     assert_eq!(w.preview_top(), 0);
     keys(&mut w, &[Key::Down, Key::Down]);
     assert_eq!(w.preview_lines()[0].text, "line 2");
@@ -239,6 +250,7 @@ fn preview_scrolls() {
     w.on_key(Key::Up);
     w.on_key(Key::Backspace);
     assert_eq!(w.screen(), ScreenId::Editor);
+    assert_eq!(w.buffer().cursor().line, 29, "reading on does: write where you read");
 }
 
 #[test]
@@ -404,10 +416,10 @@ fn menu_letters_are_unique_and_undo_works() {
     w.on_key(Key::Enter);
     w.on_key(F1);
     let mut l = w.menu().unwrap().letters();
-    assert_eq!(l.len(), 13);
+    assert_eq!(l.len(), 15);
     l.sort_unstable();
     l.dedup();
-    assert_eq!(l.len(), 13);
+    assert_eq!(l.len(), 15);
     w.on_key(Key::Char('q'));
     assert!(w.menu().is_some(), "other letters do nothing");
     w.on_key(Key::Backspace);
@@ -470,7 +482,9 @@ fn menu_and_save_work_in_the_preview() {
         w.on_key(F2);
         menu(&mut w, c);
         assert_eq!(w.screen(), screen, "{c}");
-        w.on_key(F4);
+        if c != 'u' {
+            w.on_key(F4);
+        }
         if c == 's' || c == 'u' || c == '?' {
             while w.screen() == ScreenId::Preview {
                 w.on_key(F2);
@@ -512,6 +526,9 @@ fn list_shows_how_a_document_begins() {
     new_doc(&mut w);
     typ(&mut w, "# Untitled\n\n- one\n- **two**");
     keys(&mut w, &[F3, F4]);
+    assert!(w.docs_peek().is_none() && w.waiting(), "read when the marker rests");
+    w.look();
+    assert!(!w.waiting());
     assert_eq!(w.docs_peek(), Some((6, "\u{2022} one\n\u{2022} two")));
 }
 
@@ -727,7 +744,7 @@ fn help_reachable_and_closes() {
     let mut w = w();
     new_doc(&mut w);
     w.on_key(F1);
-    for _ in 0..10 {
+    for _ in 0..20 {
         w.on_key(Key::Down);
     }
     w.on_key(Key::Enter);
@@ -736,4 +753,122 @@ fn help_reachable_and_closes() {
     assert!(!w.help_text().contains("Esc"));
     w.on_key(Key::Backspace);
     assert_eq!(w.screen(), ScreenId::Editor);
+}
+
+#[test]
+fn pausing_saves_and_says_nothing() {
+    let mut w = w();
+    new_doc(&mut w);
+    assert!(!w.waiting());
+    typ(&mut w, "a sentence");
+    assert!(w.waiting());
+    w.save_quietly();
+    assert!(!w.waiting() && w.status().is_empty() && !w.buffer().modified);
+    assert_eq!(lib::load_doc(w.kv(), "Untitled").unwrap().as_deref(), Some("a sentence"));
+    // A store that fails is worth mentioning, and it is tried again.
+    typ(&mut w, "!");
+    w.kv().fail = 1;
+    w.save_quietly();
+    assert!(w.status().starts_with("Not saved") && w.waiting());
+    w.save_quietly();
+    w.on_key(F4);
+    assert!(w.confirm().is_none());
+    assert_eq!(w.screen(), ScreenId::Docs);
+}
+
+#[test]
+fn back_to_how_it_was() {
+    let mut w = w();
+    lib::save_doc(w.kv(), "A", "one two").unwrap();
+    keys(&mut w, &[Key::Enter, Key::Enter]);
+    typ(&mut w, "zero\n");
+    w.save_quietly();
+    menu(&mut w, 'b');
+    assert_eq!(w.buffer().text(), "one two");
+    w.on_key(F4);
+    assert_eq!(lib::load_doc(w.kv(), "A").unwrap().as_deref(), Some("one two"));
+}
+
+#[test]
+fn the_last_one_written_in_comes_first() {
+    let mut w = w();
+    for n in ["A", "B", "C"] {
+        lib::save_doc(w.kv(), n, n).unwrap();
+    }
+    keys(&mut w, &[Key::Enter, Key::Down, Key::Down, Key::Enter, F4]);
+    assert_eq!((w.docs().join(""), w.docs_selected()), ("ABC".into(), 2), "looking isn't writing");
+    w.on_key(Key::Enter);
+    typ(&mut w, "x");
+    w.on_key(F4);
+    assert_eq!((w.docs().join(""), w.docs_selected()), ("CAB".into(), 0));
+}
+
+#[test]
+fn searching_documents_goes_to_the_line() {
+    let mut w = w();
+    lib::save_doc(w.kv(), "Trip", "# Trip\n\nthe pier\nthe Lighthouse\n").unwrap();
+    lib::save_doc(w.kv(), "Lighthouse", "a\nb").unwrap();
+    keys(&mut w, &[Key::Enter, Key::Char('/')]);
+    assert!(w.searching_docs());
+    typ(&mut w, "lighth");
+    w.on_key(Key::Enter);
+    assert_eq!(w.results(), [("Trip".into(), "the Lighthouse".into(), 3), ("Lighthouse".into(), "a".into(), 0)]);
+    w.on_key(Key::Enter);
+    assert_eq!((w.screen(), w.buffer().cursor().line), (ScreenId::Editor, 3));
+    assert_eq!(w.edit_rows().iter().filter_map(|r| r.found).collect::<Vec<_>>(), [(4, 10)]);
+    keys(&mut w, &[F4, Key::Char('/'), F4]);
+    assert_eq!(w.screen(), ScreenId::Docs);
+}
+
+#[test]
+fn words_count_for_the_day_once() {
+    let mut w = w();
+    new_doc(&mut w);
+    typ(&mut w, "one two three");
+    keys(&mut w, &[F3, F3]);
+    typ(&mut w, " four");
+    keys(&mut w, &[F4, F4]);
+    home_to(&mut w, 1);
+    typ(&mut w, "five");
+    w.on_key(F4);
+    assert_eq!(w.last_days(2), Some((vec![0, 4 + 1], 1)));
+    // Opening something old isn't writing it.
+    lib::save_doc(w.kv(), "Old", "a b c d e f").unwrap();
+    keys(&mut w, &[Key::Up, Key::Enter, Key::Down, Key::Enter, Key::Char('z'), F4, F4]);
+    assert_eq!(w.last_days(1), Some((vec![5], 1)), "one word longer is no new word");
+    let mut again = Writer::new(std::mem::take(w.kv()));
+    assert_eq!(again.last_days(1), None);
+    again.set_today(Some("2026-11-21".into()));
+    assert_eq!(again.last_days(2), Some((vec![5, 0], 1)));
+}
+
+#[test]
+fn just_the_page() {
+    let mut w = w_with_numbers();
+    new_doc(&mut w);
+    typ(&mut w, "x");
+    assert!(w.edit_rows()[0].line_no.is_some() && !w.plain());
+    menu(&mut w, 'w');
+    assert!(w.plain() && w.edit_rows()[0].line_no.is_none());
+    keys(&mut w, &[F4, F4]);
+    assert!(!w.plain(), "lists keep their frame");
+    assert!(lib::load_config(w.kv()).unwrap().plain);
+}
+
+/// A document longer than most, typed into: the work for a key must not grow
+/// with the text (it is measured on Xous; here it only has to be right).
+#[test]
+fn a_long_document_scrolls_right() {
+    let mut w = w();
+    let text = (0..600).map(|i| format!("Line {i} is long enough to be wrapped twice on a narrow screen\n")).collect::<String>();
+    lib::save_doc(w.kv(), "Long", &text).unwrap();
+    w.set_geometry(30, 8);
+    keys(&mut w, &[Key::Enter, Key::Enter]);
+    for _ in 0..500 {
+        w.on_key(Key::Down);
+        assert_eq!(w.edit_rows().iter().filter(|r| r.cursor.is_some()).count(), 1);
+    }
+    typ(&mut w, "a b\nc");
+    assert_eq!(w.edit_rows().iter().filter(|r| r.cursor.is_some()).count(), 1);
+    assert_eq!(w.progress().unwrap().0, text.split_whitespace().count() + 2);
 }

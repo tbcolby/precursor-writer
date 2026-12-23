@@ -8,7 +8,7 @@ mod export;
 mod ui;
 
 use num_traits::{FromPrimitive, ToPrimitive};
-use precursor_appkit::{app as kit, keys, store};
+use precursor_appkit::{app as kit, keys, pump, store};
 
 /// xous-names server name. Any unique string; NOT the GAM app name.
 const SERVER_NAME: &str = "_Writer_";
@@ -21,7 +21,21 @@ pub(crate) enum AppOp {
     BasisChanged,
     /// From the export worker: arg1 = 1 ok / 0 failed, arg2 = bytes or failure code.
     ExportDone,
+    /// Blocking scalar from the pump; answered with `pump::ack`.
+    Tick,
     Quit,
+}
+
+/// An app gets 512 KB, and a long text is held several times over while it is
+/// saved. Ask for as much as the chat apps in xous-core do.
+fn more_memory() {
+    const WANTED: usize = 2 * 1024 * 1024;
+    let limit = xous::Limits::HeapMaximum as usize;
+    if let Ok(xous::Result::Scalar2(1, now)) = xous::rsyscall(xous::SysCall::AdjustProcessLimit(limit, 0, WANTED)) {
+        if xous::rsyscall(xous::SysCall::AdjustProcessLimit(limit, now, WANTED)).is_err() {
+            log::warn!("no extra memory; very long documents may not fit");
+        }
+    }
 }
 
 fn main() -> ! {
@@ -46,10 +60,12 @@ fn main() -> ! {
         },
     );
 
+    more_memory();
     let kv = app::PddbKv::open();
     store::watch_bases(xous::connect(sid).unwrap(), AppOp::BasisChanged.to_usize().unwrap());
     let self_cid = xous::connect(sid).unwrap();
     let mut app = app::App::new(&xns, reg.screen.buffered(), kv, self_cid);
+    app.attach_pump(pump::Pump::spawn(self_cid, AppOp::Tick.to_usize().unwrap(), app::TICK_MS));
     let mut foreground = true;
 
     loop {
@@ -97,6 +113,12 @@ fn main() -> ! {
                     app.draw();
                 }
             }),
+            Some(AppOp::Tick) => {
+                if app.tick() && foreground {
+                    app.draw();
+                }
+                pump::ack(&msg);
+            }
             Some(AppOp::Quit) => break,
             None => log::warn!("unknown opcode {:?}", msg.body.id()),
         }
