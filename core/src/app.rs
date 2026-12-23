@@ -8,7 +8,7 @@
 
 use precursor_appkit_core::keys::Key;
 
-use crate::buffer::TextBuffer;
+use crate::buffer::{Cursor, TextBuffer};
 use crate::library::{self as lib, Config, Kv, LibError};
 use crate::markdown::{preview, LineKind, PreviewLine};
 use crate::text::{is_typable, untypable_over_usb};
@@ -18,6 +18,10 @@ use crate::wrap;
 pub const SEARCH_LIMIT: usize = 50;
 /// Cells reserved for line numbers when they're shown.
 pub const GUTTER: usize = 5;
+/// Characters of a document shown under the list.
+const PEEK: usize = 300;
+/// Word goals to choose from; 0 is none.
+const GOALS: [u32; 8] = [0, 100, 250, 500, 750, 1000, 1667, 2000];
 /// Longest rename / search input.
 const MAX_FIELD: usize = 40;
 
@@ -36,6 +40,10 @@ pub enum ScreenId {
     Rename,
     Export,
     Exporting,
+    /// Find and replace, in a document or a journal entry.
+    Find,
+    /// The document's headings, to jump to.
+    Outline,
 }
 
 /// Something the shell must do.
@@ -68,16 +76,25 @@ enum MenuAction {
     Today,
     Search,
     Done,
+    Undo,
+    Redo,
+    Find,
+    FindNext,
+    ReplaceNext,
+    Outline,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Menu {
-    items: Vec<(&'static str, MenuAction)>,
+    items: Vec<(&'static str, char, MenuAction)>,
     pub selected: usize,
 }
 
 impl Menu {
-    pub fn labels(&self) -> Vec<&'static str> { self.items.iter().map(|(l, _)| *l).collect() }
+    pub fn labels(&self) -> Vec<&'static str> { self.items.iter().map(|(l, _, _)| *l).collect() }
+
+    /// The letter that picks each item without moving to it.
+    pub fn letters(&self) -> Vec<char> { self.items.iter().map(|(_, c, _)| *c).collect() }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,6 +122,8 @@ pub struct RowView {
     /// Cursor cell on this row, if the cursor is here.
     pub cursor: Option<usize>,
     pub kind: LineKind,
+    /// Cells of this row that Find found last.
+    pub found: Option<(usize, usize)>,
 }
 
 /// The day's line on the home screen: `Saturday 16 January`.
@@ -156,6 +175,18 @@ pub struct Writer<K: Kv> {
     rows: usize,
     top: usize,
     preview_top: usize,
+    /// Screen that Find or the outline goes back to.
+    tool_return: ScreenId,
+    find: String,
+    replace: String,
+    /// Which of the two is being typed: 0 = find, 1 = replace.
+    find_field: usize,
+    /// The match the cursor was put on: its start and end column.
+    found: Option<(Cursor, usize)>,
+    outline: Vec<(String, usize)>,
+    outline_sel: usize,
+    /// Document under the cursor in the list: its name, words and beginning.
+    peek: (String, usize, String),
 }
 
 pub const HOME_ITEMS: [&str; 5] = ["Documents", "Journal", "Typewriter", "Settings", "Help"];
@@ -199,6 +230,14 @@ impl<K: Kv> Writer<K> {
             rows: 12,
             top: 0,
             preview_top: 0,
+            tool_return: ScreenId::Editor,
+            find: String::new(),
+            replace: String::new(),
+            find_field: 0,
+            found: None,
+            outline: Vec::new(),
+            outline_sel: 0,
+            peek: Default::default(),
         };
         w.refresh_home();
         w
@@ -253,6 +292,10 @@ impl<K: Kv> Writer<K> {
             format!("Autosave on leave: {}", if self.config.autosave { "on" } else { "off" }),
             format!("Line numbers: {}", if self.config.show_line_numbers { "on" } else { "off" }),
             format!("Start on: {mode}"),
+            match self.config.goal {
+                0 => "Word goal: off".into(),
+                n => format!("Word goal: {} words", crate::text::group_thousands(n as usize)),
+            },
         ]
     }
 
@@ -262,9 +305,28 @@ impl<K: Kv> Writer<K> {
             ScreenId::Journal | ScreenId::Search => &self.journal,
             ScreenId::Typewriter | ScreenId::Summary => &self.typewriter,
             ScreenId::Preview if self.preview_return == ScreenId::Journal => &self.journal,
+            ScreenId::Find | ScreenId::Outline if self.tool_return == ScreenId::Journal => &self.journal,
             _ => &self.editor,
         }
     }
+
+    /// Words written, and the goal if there is one, on screens for writing.
+    pub fn progress(&self) -> Option<(usize, Option<usize>)> {
+        matches!(self.screen, ScreenId::Editor | ScreenId::Journal | ScreenId::Typewriter | ScreenId::Summary)
+            .then(|| (self.buffer().word_count(), Some(self.config.goal as usize).filter(|&g| g > 0)))
+    }
+
+    /// `(find, replace, which is being typed)`.
+    pub fn find_fields(&self) -> (&str, &str, usize) { (&self.find, &self.replace, self.find_field) }
+
+    /// How often the text to find occurs.
+    pub fn find_count(&self) -> usize { self.buffer().find_all(&self.find).len() }
+
+    /// Headings of the document, and the one marked.
+    pub fn outline(&self) -> (Vec<&str>, usize) { (self.outline.iter().map(|(t, _)| t.as_str()).collect(), self.outline_sel) }
+
+    /// Words in the marked document of the list, and how it begins.
+    pub fn docs_peek(&self) -> Option<(usize, &str)> { (!self.docs.is_empty()).then_some((self.peek.1, self.peek.2.as_str())) }
 
     /// Words, characters, lines of the typewriter session.
     pub fn summary(&self) -> (usize, usize, usize) {
@@ -288,7 +350,12 @@ impl<K: Kv> Writer<K> {
             .take(self.rows)
             .map(|(i, r)| {
                 let line = &buf.lines()[r.line];
+                let found = self.found.filter(|(at, end)| at.line == r.line && at.col < r.end && *end > r.start).map(|(at, end)| {
+                    let cell = |col: usize| crate::text::cells(&line[r.start..col.clamp(r.start, r.end)]);
+                    (cell(at.col), cell(end))
+                });
                 RowView {
+                    found,
                     text: line[r.start..r.end].to_string(),
                     line_no: (numbers && r.start == 0).then_some(r.line + 1),
                     cursor: (i == crow).then_some(ccell),
@@ -348,6 +415,8 @@ impl<K: Kv> Writer<K> {
                     Effect::None
                 }
                 ScreenId::Rename => self.rename_key(key),
+                ScreenId::Find => self.find_key(key),
+                ScreenId::Outline => self.outline_key(key),
                 ScreenId::Export => self.export_key(key),
                 ScreenId::Exporting => {
                     if key.is_back() {
@@ -391,6 +460,11 @@ impl<K: Kv> Writer<K> {
                 self.status = format!("Settings: {}", e.message());
             }
         }
+        if matches!(self.screen, ScreenId::Find | ScreenId::Outline) {
+            self.screen = self.tool_return;
+        }
+        self.found = None;
+        self.peek = Default::default();
         self.refresh_docs();
         self.refresh_home();
         let editing_doc = matches!(
@@ -447,7 +521,7 @@ impl<K: Kv> Writer<K> {
         self.top = wrap::scroll_to(self.top.min(rows.len().saturating_sub(1)), crow, self.rows);
     }
 
-    fn open_menu(&mut self, items: Vec<(&'static str, MenuAction)>) { self.menu = Some(Menu { items, selected: 0 }); }
+    fn open_menu(&mut self, items: Vec<(&'static str, char, MenuAction)>) { self.menu = Some(Menu { items, selected: 0 }); }
 
     fn show_help(&mut self) {
         self.help_return = self.screen;
@@ -457,6 +531,7 @@ impl<K: Kv> Writer<K> {
     fn set_screen(&mut self, s: ScreenId) {
         self.screen = s;
         self.top = 0;
+        self.found = None;
         if s == ScreenId::Home {
             self.refresh_home();
         }
@@ -469,6 +544,10 @@ impl<K: Kv> Writer<K> {
         let journal = match &self.today {
             None => "Set the device's clock first".into(),
             Some(d) => match lib::load_entry(&mut self.kv, d) {
+                Ok(Some(t)) if self.config.goal > 0 => {
+                    let goal = crate::text::group_thousands(self.config.goal as usize);
+                    format!("{}: {} of {goal} words", long_date(d), crate::text::group_thousands(words(&t)))
+                }
                 Ok(Some(t)) => format!("{}: {} so far", long_date(d), count(words(&t), "word")),
                 _ if days == 0 => format!("{}: a good day to start", long_date(d)),
                 _ => format!("{}: not written yet", long_date(d)),
@@ -501,6 +580,38 @@ impl<K: Kv> Writer<K> {
             }
         }
         self.docs_sel = self.docs_sel.min(self.docs.len().saturating_sub(1));
+        self.peek = Default::default();
+        self.look();
+    }
+
+    /// Read the beginning of the marked document.
+    fn look(&mut self) {
+        let Some(name) = self.docs.get(self.docs_sel).filter(|n| **n != self.peek.0).cloned() else { return };
+        self.peek = match lib::load_doc(&mut self.kv, &name) {
+            Ok(text) => {
+                let text = text.unwrap_or_default();
+                let mut start = String::new();
+                for l in preview(&text) {
+                    // The title usually says the name again.
+                    if l.text.trim().is_empty() || (start.is_empty() && l.text.trim() == name) {
+                        continue;
+                    }
+                    if !start.is_empty() {
+                        start.push('\n');
+                    }
+                    if let Some(m) = l.marker {
+                        start.push_str(&m);
+                        start.push(' ');
+                    }
+                    start.push_str(l.text.trim());
+                    if start.chars().count() > PEEK {
+                        break;
+                    }
+                }
+                (name, text.split_whitespace().count(), crate::text::truncate_chars(&start, PEEK))
+            }
+            Err(e) => (name, 0, e.message()),
+        };
     }
 
     fn report(&mut self, r: Result<(), LibError>, ok: &str) -> bool {
@@ -597,7 +708,144 @@ impl<K: Kv> Writer<K> {
         self.open_journal(&date);
     }
 
+    /// Menu items for changing text, on both editing screens.
+    fn edit_items(&self) -> Vec<(&'static str, char, MenuAction)> {
+        let mut items = vec![
+            ("Undo", 'u', MenuAction::Undo),
+            ("Redo", 'r', MenuAction::Redo),
+            ("Find and replace", 'f', MenuAction::Find),
+        ];
+        if !self.find.is_empty() {
+            items.push(("Find next", 'g', MenuAction::FindNext));
+        }
+        if self.found.is_some() {
+            items.push(("Replace this one", 'e', MenuAction::ReplaceNext));
+        }
+        items
+    }
+
+    /// The text being edited, also from Find and the outline.
+    fn text_mut(&mut self) -> &mut TextBuffer {
+        let on = if matches!(self.screen, ScreenId::Find | ScreenId::Outline) { self.tool_return } else { self.screen };
+        if on == ScreenId::Journal {
+            &mut self.journal
+        } else {
+            &mut self.editor
+        }
+    }
+
+    /// Put the cursor on the next match, from the top again after the last.
+    fn find_next(&mut self) {
+        let all = self.buffer().find_all(&self.find);
+        let Some(first) = all.first().copied() else {
+            self.found = None;
+            self.status = if self.find.is_empty() { "Nothing to find yet".into() } else { "Not found".into() };
+            return;
+        };
+        let here = self.text_mut().cursor();
+        // The match under the cursor counts the first time only.
+        let after = |at: Cursor| (at.line, at.col) >= (here.line, here.col) && self.found.map(|f| f.0) != Some(at);
+        let (i, hit) = all.iter().copied().enumerate().find(|(_, m)| after(m.0)).unwrap_or((0, first));
+        self.text_mut().set_cursor(hit.0.line, hit.1);
+        self.found = Some(hit);
+        if matches!(self.screen, ScreenId::Find) {
+            self.screen = self.tool_return;
+        }
+        self.status = format!("{} of {}: F1 g next, F1 e replaces it", i + 1, all.len());
+    }
+
+    fn replace_next(&mut self) {
+        let Some((at, end)) = self.found.take() else { return };
+        let with = self.replace.clone();
+        self.text_mut().replace(at, Cursor { line: at.line, col: end }, &with);
+        if self.buffer().find_all(&self.find).is_empty() {
+            self.status = "Replaced. That was the last one.".into();
+        } else {
+            self.find_next();
+        }
+    }
+
+    fn find_key(&mut self, key: Key) -> Effect {
+        let field = if self.find_field == 0 { &mut self.find } else { &mut self.replace };
+        match key {
+            Key::Up => self.find_field = 0,
+            Key::Down => self.find_field = 1,
+            Key::Enter => {
+                self.found = None;
+                self.find_next();
+            }
+            Key::F(3) => {
+                let all = self.buffer().find_all(&self.find);
+                if all.is_empty() {
+                    self.status = "Not found: nothing replaced".into();
+                } else {
+                    let with = self.replace.clone();
+                    self.text_mut().replace_all(&all, &with);
+                    self.found = None;
+                    self.screen = self.tool_return;
+                    self.status = format!("Replaced {}. F1 u takes it back.", all.len());
+                }
+            }
+            Key::Backspace if !field.is_empty() => {
+                field.pop();
+            }
+            Key::Backspace if self.find_field == 1 => self.find_field = 0,
+            Key::Backspace | Key::F(4) => self.screen = self.tool_return,
+            Key::Char(c) if is_typable(c) && field.chars().count() < MAX_FIELD => field.push(c),
+            _ => {}
+        }
+        Effect::None
+    }
+
+    fn open_outline(&mut self) {
+        let mut items = vec![("Top".to_string(), 0)];
+        let mut fence = false;
+        for (i, line) in self.editor.lines().iter().enumerate() {
+            if line.trim_start().starts_with("```") {
+                fence = !fence;
+            }
+            let kind = LineKind::classify(line);
+            let indent = match kind {
+                LineKind::Heading1 => 0,
+                LineKind::Heading2 => 1,
+                LineKind::Heading3 => 2,
+                _ => continue,
+            };
+            if !fence {
+                let text = crate::markdown::inline(LineKind::strip_prefix(line, kind));
+                items.push((format!("{}{}", "   ".repeat(indent), text.trim()), i));
+            }
+        }
+        items.push(("End".to_string(), usize::MAX));
+        let here = self.editor.cursor().line;
+        self.outline_sel = items.iter().rposition(|&(_, l)| l <= here).unwrap_or(0);
+        self.outline = items;
+        self.tool_return = self.screen;
+        self.screen = ScreenId::Outline;
+    }
+
+    fn outline_key(&mut self, key: Key) -> Effect {
+        match key {
+            Key::Up => self.outline_sel = self.outline_sel.saturating_sub(1),
+            Key::Down => self.outline_sel = (self.outline_sel + 1).min(self.outline.len().saturating_sub(1)),
+            Key::Enter => {
+                let line = self.outline.get(self.outline_sel).map_or(0, |o| o.1);
+                let col = if line == usize::MAX { usize::MAX } else { 0 };
+                self.text_mut().set_cursor(line, col);
+                self.screen = self.tool_return;
+                // Show what follows the heading, not just the heading.
+                if line != usize::MAX {
+                    self.top = usize::MAX;
+                }
+            }
+            k if k.is_back() => self.screen = self.tool_return,
+            _ => {}
+        }
+        Effect::None
+    }
+
     fn edit_key(&mut self, key: Key) {
+        self.found = None;
         let width = self.wrap_width();
         let buf = match self.screen {
             ScreenId::Journal => &mut self.journal,
@@ -652,7 +900,7 @@ impl<K: Kv> Writer<K> {
                 3 => self.set_screen(ScreenId::Settings),
                 _ => self.show_help(),
             },
-            Key::F(1) => self.open_menu(vec![("Help", MenuAction::Help)]),
+            Key::F(1) => self.open_menu(vec![("Help", '?', MenuAction::Help)]),
             k if k.is_back() => return Effect::Leave,
             _ => {}
         }
@@ -671,13 +919,16 @@ impl<K: Kv> Writer<K> {
             Key::Char('n') => self.new_doc(),
             Key::Char('d') if n > 0 => self.ask_delete(self.docs[self.docs_sel].clone()),
             Key::F(1) => self.open_menu(vec![
-                ("Open", MenuAction::OpenDoc),
-                ("New document", MenuAction::NewDoc),
-                ("Delete selected", MenuAction::DeleteSelected),
-                ("Help", MenuAction::Help),
+                ("Open", 'o', MenuAction::OpenDoc),
+                ("New document", 'n', MenuAction::NewDoc),
+                ("Delete selected", 'd', MenuAction::DeleteSelected),
+                ("Help", '?', MenuAction::Help),
             ]),
             k if k.is_back() => self.set_screen(ScreenId::Home),
             _ => {}
+        }
+        if self.screen == ScreenId::Docs {
+            self.look();
         }
         Effect::None
     }
@@ -692,15 +943,18 @@ impl<K: Kv> Writer<K> {
 
     fn editor_key(&mut self, key: Key) -> Effect {
         match key {
-            Key::F(1) => self.open_menu(vec![
-                ("Save", MenuAction::Save),
-                ("Preview", MenuAction::Preview),
-                ("Export", MenuAction::Export),
-                ("Rename", MenuAction::Rename),
-                ("Delete document", MenuAction::DeleteCurrent),
-                ("New document", MenuAction::NewDoc),
-                ("Help", MenuAction::Help),
-            ]),
+            Key::F(1) => {
+                let mut items = vec![("Save", 's', MenuAction::Save), ("Preview", 'p', MenuAction::Preview)];
+                items.extend([
+                    ("Export", 'x', MenuAction::Export),
+                    ("Rename", 'm', MenuAction::Rename),
+                    ("Delete document", 'd', MenuAction::DeleteCurrent),
+                    ("New document", 'n', MenuAction::NewDoc),
+                ]);
+                items.extend(self.edit_items());
+                items.extend([("Go to a heading", 'h', MenuAction::Outline), ("Help", '?', MenuAction::Help)]);
+                self.open_menu(items);
+            }
             Key::F(2) => self.enter_preview(),
             Key::F(3) => {
                 self.save_doc();
@@ -745,15 +999,19 @@ impl<K: Kv> Writer<K> {
 
     fn journal_key(&mut self, key: Key) -> Effect {
         match key {
-            Key::F(1) => self.open_menu(vec![
-                ("Save", MenuAction::Save),
-                ("Previous day", MenuAction::PrevDay),
-                ("Next day", MenuAction::NextDay),
-                ("Today", MenuAction::Today),
-                ("Search", MenuAction::Search),
-                ("Preview", MenuAction::Preview),
-                ("Help", MenuAction::Help),
-            ]),
+            Key::F(1) => {
+                let mut items = vec![
+                    ("Save", 's', MenuAction::Save),
+                    ("Previous day", '[', MenuAction::PrevDay),
+                    ("Next day", ']', MenuAction::NextDay),
+                    ("Today", 't', MenuAction::Today),
+                    ("Search all days", '/', MenuAction::Search),
+                    ("Preview", 'p', MenuAction::Preview),
+                ];
+                items.extend(self.edit_items());
+                items.push(("Help", '?', MenuAction::Help));
+                self.open_menu(items);
+            }
             Key::F(2) => self.enter_preview(),
             Key::F(3) => {
                 self.save_journal();
@@ -810,7 +1068,7 @@ impl<K: Kv> Writer<K> {
         match key {
             Key::Enter => self.typewriter.append_newline(),
             Key::Char(c) if is_typable(c) => self.typewriter.append_char(c),
-            Key::F(1) => self.open_menu(vec![("Done (summary)", MenuAction::Done), ("Help", MenuAction::Help)]),
+            Key::F(1) => self.open_menu(vec![("Done (summary)", 'd', MenuAction::Done), ("Help", '?', MenuAction::Help)]),
             Key::F(4) if self.typewriter.is_blank() => {
                 // Nothing written: nothing to sum up.
                 let _ = lib::delete_draft(&mut self.kv);
@@ -856,11 +1114,16 @@ impl<K: Kv> Writer<K> {
     fn settings_key(&mut self, key: Key) -> Effect {
         match key {
             Key::Up => self.settings_sel = self.settings_sel.saturating_sub(1),
-            Key::Down => self.settings_sel = (self.settings_sel + 1).min(2),
+            Key::Down => self.settings_sel = (self.settings_sel + 1).min(3),
             Key::Enter | Key::Left | Key::Right => {
                 match self.settings_sel {
                     0 => self.config.autosave = !self.config.autosave,
                     1 => self.config.show_line_numbers = !self.config.show_line_numbers,
+                    3 => {
+                        let i = GOALS.iter().position(|&g| g == self.config.goal).unwrap_or(0);
+                        let step = if key == Key::Left { GOALS.len() - 1 } else { 1 };
+                        self.config.goal = GOALS[(i + step) % GOALS.len()];
+                    }
                     _ => {
                         let step = if key == Key::Left { 2 } else { 1 };
                         self.config.default_mode = (self.config.default_mode + step) % 3;
@@ -947,9 +1210,15 @@ impl<K: Kv> Writer<K> {
             Key::Up => menu.selected = menu.selected.saturating_sub(1),
             Key::Down => menu.selected = (menu.selected + 1).min(menu.items.len() - 1),
             Key::Enter => {
-                let action = menu.items[menu.selected].1;
+                let action = menu.items[menu.selected].2;
                 self.menu = None;
                 return self.menu_action(action);
+            }
+            Key::Char(c) => {
+                if let Some(&(_, _, action)) = menu.items.iter().find(|i| i.1 == c.to_ascii_lowercase()) {
+                    self.menu = None;
+                    return self.menu_action(action);
+                }
             }
             Key::F(1) | Key::F(4) | Key::Backspace => self.menu = None,
             _ => {}
@@ -999,6 +1268,23 @@ impl<K: Kv> Writer<K> {
                 self.screen = ScreenId::Search;
             }
             MenuAction::Done => return self.typewriter_key(Key::F(4)),
+            MenuAction::Undo | MenuAction::Redo => {
+                self.found = None;
+                let undo = action == MenuAction::Undo;
+                let buf = self.text_mut();
+                let did = if undo { buf.undo() } else { buf.redo() };
+                if !did {
+                    self.status = if undo { "Nothing to undo" } else { "Nothing to redo" }.into();
+                }
+            }
+            MenuAction::Find => {
+                self.tool_return = self.screen;
+                self.find_field = 0;
+                self.screen = ScreenId::Find;
+            }
+            MenuAction::FindNext => self.find_next(),
+            MenuAction::ReplaceNext => self.replace_next(),
+            MenuAction::Outline => self.open_outline(),
         }
         Effect::None
     }
@@ -1057,13 +1343,13 @@ impl<K: Kv> Writer<K> {
 fn help(screen: ScreenId) -> &'static str {
     match screen {
         ScreenId::Editor => {
-            "EDITOR\n\nF1  Menu (save, export, rename, delete, new)\nF2  Preview\nF3  Save\nF4  Back to documents\n\nArrows  Move the cursor\nEnter  New line\nBackspace  Delete"
+            "EDITOR\n\nF1  Menu: undo, find, headings, export...\n    Each item shows a letter: F1 u undoes\nF2  Preview\nF3  Save\nF4  Back to documents\n\nArrows  Move the cursor\nEnter  New line\nBackspace  Delete"
         }
         ScreenId::Docs => {
             "DOCUMENTS\n\nUp/Down  Choose\nEnter  Open\nn  New document\nd  Delete (asks first)\nF1  Menu\nF4 / Backspace  Back"
         }
         ScreenId::Journal => {
-            "JOURNAL\n\nOne entry per day.\nF1  Menu (days, today, search)\nF2  Preview\nF3  Save\nF4  Back (saves)\n\nA cleared entry is deleted."
+            "JOURNAL\n\nOne entry per day.\nF1  Menu: days, search, undo, find...\n    F1 [ and F1 ] change the day\nF2  Preview\nF3  Save\nF4  Back (saves)\n\nA cleared entry is deleted."
         }
         ScreenId::Typewriter => {
             "TYPEWRITER\n\nType freely: no backspace,\nno cursor movement.\nThe draft is kept if you leave.\n\nF1  Menu\nF4  Finish (summary)"

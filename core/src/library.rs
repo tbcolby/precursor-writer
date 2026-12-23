@@ -83,10 +83,13 @@ pub struct Config {
     pub default_mode: u8,
     pub autosave: bool,
     pub show_line_numbers: bool,
+    /// Words to write; 0 = no goal. Missing in records before 0.4.
+    #[serde(default)]
+    pub goal: u32,
 }
 
 impl Default for Config {
-    fn default() -> Self { Self { version: RECORD_VERSION, default_mode: 0, autosave: true, show_line_numbers: false } }
+    fn default() -> Self { Self { version: RECORD_VERSION, default_mode: 0, autosave: true, show_line_numbers: false, goal: 0 } }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -366,6 +369,7 @@ pub fn load_config(kv: &mut impl Kv) -> Result<Config> {
             default_mode: (*mode).min(2),
             autosave: *autosave != 0,
             show_line_numbers: *lines != 0,
+            goal: 0,
         }),
         _ => Err(LibError::Unreadable("settings")),
     }

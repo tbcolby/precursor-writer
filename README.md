@@ -7,13 +7,17 @@ Status: builds at the toolkit's xous-core anchor, clippy-clean, host tests pass 
 ## Features
 
 - **Documents**: create, open, rename, delete (asks first). Soft-wrapped editing in a monospace font so the caret sits where the text is. Optional line numbers. Word count in the status line. Emoji, accents and CJK can be typed and edited; the cursor never lands inside a multi-byte character.
+- **Undo and redo**, a word at a time, for as long as the document is open.
+- **Find and replace**, one by one or all at once, in documents and journal entries. Replacing all is one step to undo.
+- **Go to a heading** from a list of the document's headings, its top and its end.
+- **Word goal** (settings): a bar fills up as you write, and the home screen says how far today's entry is.
 - **Preview**: headings, lists, block quotes, fenced code blocks and horizontal rules rendered line by line; `**bold**`, `__bold__`, backticks and `[links](url)` are shown as plain text. Scrolls through the whole document.
 - **Journal**: one entry per day from the device clock. Previous / next day and today from the menu; switching days saves first. Search across all entries (case-insensitive, newest first, up to 50 matching lines); Enter opens a result. Clearing an entry deletes it. If the clock isn't set the journal won't open (0.2 filed entries under 1970-01-01).
 - **Typewriter**: append only, no backspace, no cursor movement. The session is kept as a draft when you leave or the app loses focus, and resumes next time. The summary shows words, characters and lines and lets you save it as a document ("Freewrite", "Freewrite 2", …), discard it (asks first) or keep the draft.
 - **Export** from the editor menu:
   - **TCP**: the device listens on port 7879 and shows a one-time six-digit code. Send the code first: `echo 123456 | nc <device-ip> 7879 > doc.md`. Three wrong codes or two minutes without a client end the export; F4 cancels. The text travels unencrypted on your local network. The code comes from the TRNG; if the TRNG fails, there is no export.
   - **USB keyboard**: types the document on the connected computer through the USB HID autotype API. Characters a USB keyboard can't type are counted first and you're asked before they're dropped.
-- **Settings**: autosave when leaving or losing focus (on by default), line numbers, and which home item is selected at start.
+- **Settings**: autosave when leaving or losing focus (on by default), line numbers, a word goal, and which home item is selected at start.
 
 ## Keys
 
@@ -21,7 +25,7 @@ The device has no Escape key, and `∴` opens the system menu without reaching t
 
 | Key | Action |
 |---|---|
-| F1 | Menu for the current screen (Up/Down, Enter; F1, F4 or Backspace closes it) |
+| F1 | Menu for the current screen (Up/Down and Enter, or the letter beside an item: F1 `u` undoes, F1 `f` finds; F1, F4 or Backspace closes it) |
 | F2 | Preview on/off (editor, journal) |
 | F3 | Save (editor, journal) |
 | F4 | Back. In the editor with unsaved changes it asks: `y` save, `n` discard, F4 cancel |
@@ -34,8 +38,11 @@ The device has no Escape key, and `∴` opens the system menu without reaching t
 | Home | Enter | Documents, Journal, Typewriter, Settings, Help |
 | | F4 / Backspace | Leave the app (it keeps running; unsaved work is autosaved if enabled) |
 | Documents | `n` / `d` | New document / delete selected (asks) |
-| Editor menu | | Save, Preview, Export, Rename, Delete document, New document, Help |
-| Journal menu | | Save, Previous day, Next day, Today, Search, Preview, Help |
+| Editor menu | `s p x m d n u r f h ?` | Save, Preview, Export, Rename, Delete document, New document, Undo, Redo, Find and replace, Go to a heading, Help |
+| | `g` / `e` | After a search: find next / replace this one |
+| Find and replace | type, ↑ ↓ | The text to find, and what to put in its place |
+| | Enter / F3 | Go to the next match / replace all |
+| Journal menu | `s [ ] t / p u r f ?` | Save, Previous day, Next day, Today, Search all days, Preview, Undo, Redo, Find and replace, Help |
 | Search | type, Enter | Search; Enter again opens the selected result. F4 back |
 | Typewriter | F4 | Finish and show the summary |
 | Summary | Enter or `s` / `d` / `k` / F4 | Save as document / discard (asks) / keep draft and go home / keep typing |
@@ -50,7 +57,7 @@ The device has no Escape key, and `∴` opens the system menu without reaching t
 | `writer.docs` | `doc_<name>` | JSON: `version`, title, content |
 | `writer.journal` | `_index` | JSON: `version`, dates with an entry |
 | `writer.journal` | `YYYY-MM-DD` | JSON: `version`, text |
-| `writer.settings` | `config` | JSON: `version`, default mode, autosave, line numbers |
+| `writer.settings` | `config` | JSON: `version`, default mode, autosave, line numbers, word goal |
 | `writer.settings` | `typewriter_draft` | JSON: `version`, text |
 
 - Every write goes through `precursor-appkit`'s `Store`: delete the key in its basis, rewrite, sync. 0.2 wrote over values in place, so a shorter document kept the end of the old one.
@@ -64,7 +71,7 @@ The device has no Escape key, and `∴` opens the system menu without reaching t
 
 - Renode capture not yet run; no on-device verification of this version.
 - Inline markdown is stripped, not styled (one font per line).
-- No undo, no selection, copy or paste, no Home/End keys.
+- No selection, copy or paste, no Home/End keys. Undo reaches back through about 128 KB of changes and is forgotten when the document is closed.
 - Each key redraws the whole screen.
 - Journal dates come from the local time setting; there is no time-zone handling beyond that.
 - TCP export is plaintext; use it only on a network you trust, or use USB autotype.

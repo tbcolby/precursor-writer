@@ -19,19 +19,42 @@ pub struct TextBuffer {
     lines: Vec<String>,
     cursor: Cursor,
     pub modified: bool,
+    done: Vec<Step>,
+    undone: Vec<Step>,
+    /// Steps of the same group may be joined, or belong together.
+    group: u32,
 }
+
+/// One change, enough to take it back or do it again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Step {
+    group: u32,
+    /// Part of a replace-all: undone with the rest of its group.
+    many: bool,
+    at: Cursor,
+    removed: String,
+    inserted: String,
+    before: Cursor,
+}
+
+impl Step {
+    fn size(&self) -> usize { self.removed.len() + self.inserted.len() + core::mem::size_of::<Step>() }
+}
+
+/// Bytes of undo history kept.
+const MAX_HISTORY: usize = 128 * 1024;
 
 impl Default for TextBuffer {
     fn default() -> Self { Self::new() }
 }
 
 impl TextBuffer {
-    pub fn new() -> Self { Self { lines: vec![String::new()], cursor: Cursor::default(), modified: false } }
+    pub fn new() -> Self { Self::from_text("") }
 
     /// Split on `'\n'` (not `lines()`, which drops a trailing empty line).
     pub fn from_text(text: &str) -> Self {
         let lines: Vec<String> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).to_string()).collect();
-        Self { lines, cursor: Cursor::default(), modified: false }
+        Self { lines, cursor: Cursor::default(), modified: false, done: Vec::new(), undone: Vec::new(), group: 0 }
     }
 
     pub fn lines(&self) -> &[String] { &self.lines }
@@ -52,47 +75,174 @@ impl TextBuffer {
     fn line(&self) -> &str { &self.lines[self.cursor.line] }
 
     pub fn insert_char(&mut self, ch: char) {
-        let Cursor { line, col } = self.cursor;
-        self.lines[line].insert(col, ch);
-        self.cursor.col += ch.len_utf8();
-        self.modified = true;
+        let mut b = [0; 4];
+        self.edit(self.cursor, self.cursor, ch.encode_utf8(&mut b));
     }
 
     pub fn delete_back(&mut self) {
         let Cursor { line, col } = self.cursor;
         if col > 0 {
-            let prev = prev_boundary(&self.lines[line], col);
-            self.lines[line].replace_range(prev..col, "");
-            self.cursor.col = prev;
-            self.modified = true;
+            self.edit(Cursor { line, col: prev_boundary(&self.lines[line], col) }, self.cursor, "");
         } else if line > 0 {
-            let current = self.lines.remove(line);
-            self.cursor.line -= 1;
-            self.cursor.col = self.lines[line - 1].len();
-            self.lines[line - 1].push_str(&current);
-            self.modified = true;
+            self.edit(Cursor { line: line - 1, col: self.lines[line - 1].len() }, self.cursor, "");
         }
     }
 
     pub fn delete_forward(&mut self) {
         let Cursor { line, col } = self.cursor;
         if col < self.lines[line].len() {
-            let next = next_boundary(&self.lines[line], col);
-            self.lines[line].replace_range(col..next, "");
-            self.modified = true;
+            self.edit(self.cursor, Cursor { line, col: next_boundary(&self.lines[line], col) }, "");
         } else if line + 1 < self.lines.len() {
-            let next = self.lines.remove(line + 1);
-            self.lines[line].push_str(&next);
-            self.modified = true;
+            self.edit(self.cursor, Cursor { line: line + 1, col: 0 }, "");
         }
     }
 
-    pub fn newline(&mut self) {
-        let Cursor { line, col } = self.cursor;
-        let rest = self.lines[line].split_off(col);
-        self.lines.insert(line + 1, rest);
-        self.cursor = Cursor { line: line + 1, col: 0 };
+    pub fn newline(&mut self) { self.edit(self.cursor, self.cursor, "\n"); }
+
+    /// Put `with` in place of the text from `from` to `to`, as one step to undo.
+    pub fn replace(&mut self, from: Cursor, to: Cursor, with: &str) {
+        self.group += 1;
+        self.edit(from, to, with);
+        self.group += 1;
+    }
+
+    /// Replace every one of these stretches (in order, not overlapping) as
+    /// one step to undo.
+    pub fn replace_all(&mut self, found: &[(Cursor, usize)], with: &str) {
+        self.group += 1;
+        for (at, end) in found.iter().rev() {
+            let before = self.cursor;
+            let removed = self.swap(*at, Cursor { line: at.line, col: *end }, with);
+            self.done.push(Step { group: self.group, many: true, at: *at, removed, inserted: with.to_string(), before });
+        }
+        if !found.is_empty() {
+            self.modified = true;
+            self.undone.clear();
+            self.trim_history();
+        }
+        self.group += 1;
+    }
+
+    /// Every change to the text goes through here, so that it can be undone.
+    fn edit(&mut self, from: Cursor, to: Cursor, with: &str) {
+        let before = self.cursor;
+        let removed = self.swap(from, to, with);
         self.modified = true;
+        self.undone.clear();
+        if let Some(last) = self.done.last_mut().filter(|s| s.group == self.group) {
+            let end = advance(last.at, &last.inserted);
+            // Letters typed one after the other are undone a word at a time...
+            let same_word = !last.inserted.ends_with(char::is_whitespace) || with.starts_with(' ');
+            if removed.is_empty() && last.removed.is_empty() && from == end && with != "\n" && same_word {
+                last.inserted.push_str(with);
+                return;
+            }
+            // ... and so are letters deleted in a row.
+            if with.is_empty() && last.inserted.is_empty() && to == last.at && removed != "\n" && !last.removed.starts_with(char::is_whitespace) {
+                last.removed.insert_str(0, &removed);
+                last.at = from;
+                return;
+            }
+        }
+        self.done.push(Step { group: self.group, many: false, at: from, removed, inserted: with.to_string(), before });
+        self.trim_history();
+    }
+
+    /// Forget the oldest steps when they hold too much.
+    fn trim_history(&mut self) {
+        let mut size: usize = self.done.iter().map(Step::size).sum();
+        // The newest step always stays, whatever its size.
+        let mut drop = 0;
+        while size > MAX_HISTORY && drop + 1 < self.done.len() {
+            size -= self.done[drop].size();
+            drop += 1;
+        }
+        // Never half of a replace-all.
+        while drop > 0 && drop < self.done.len() && self.done[drop].group == self.done[drop - 1].group && self.done[drop].many {
+            drop += 1;
+        }
+        self.done.drain(..drop.min(self.done.len()));
+    }
+
+    /// Change the text without recording it. Returns what was there.
+    fn swap(&mut self, from: Cursor, to: Cursor, with: &str) -> String {
+        let tail = self.lines[to.line].split_off(to.col);
+        let removed = if from.line == to.line {
+            self.lines[from.line].split_off(from.col)
+        } else {
+            let first = self.lines[from.line].split_off(from.col);
+            let rest: Vec<String> = self.lines.drain(from.line + 1..=to.line).collect();
+            format!("{first}\n{}", rest.join("\n"))
+        };
+        let mut at = from.line;
+        for (n, part) in with.split('\n').enumerate() {
+            if n > 0 {
+                at += 1;
+                self.lines.insert(at, String::new());
+            }
+            self.lines[at].push_str(part);
+        }
+        self.cursor = Cursor { line: at, col: self.lines[at].len() };
+        self.lines[at].push_str(&tail);
+        removed
+    }
+
+    pub fn can_undo(&self) -> bool { !self.done.is_empty() }
+
+    pub fn can_redo(&self) -> bool { !self.undone.is_empty() }
+
+    /// Take back the last step. False if there is none.
+    pub fn undo(&mut self) -> bool {
+        let Some(group) = self.done.last().map(|s| (s.group, s.many)) else { return false };
+        while let Some(s) = self.done.pop() {
+            self.swap(s.at, advance(s.at, &s.inserted), &s.removed);
+            self.cursor = s.before;
+            self.undone.push(s);
+            if !group.1 || self.done.last().map(|s| s.group) != Some(group.0) {
+                break;
+            }
+        }
+        self.group += 1;
+        self.modified = true;
+        true
+    }
+
+    /// Do again what was undone last. False if there is nothing.
+    pub fn redo(&mut self) -> bool {
+        let Some(group) = self.undone.last().map(|s| (s.group, s.many)) else { return false };
+        while let Some(s) = self.undone.pop() {
+            self.swap(s.at, advance(s.at, &s.removed), &s.inserted);
+            self.done.push(s);
+            if !group.1 || self.undone.last().map(|s| s.group) != Some(group.0) {
+                break;
+            }
+        }
+        self.group += 1;
+        self.modified = true;
+        true
+    }
+
+    /// Every place `query` occurs, whatever the case: where it starts and the
+    /// byte offset in the line where it ends.
+    pub fn find_all(&self, query: &str) -> Vec<(Cursor, usize)> {
+        let want: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+        let mut out = Vec::new();
+        if want.is_empty() {
+            return out;
+        }
+        for (line, text) in self.lines.iter().enumerate() {
+            let mut col = 0;
+            while col < text.len() {
+                match match_len(&text[col..], &want) {
+                    Some(n) => {
+                        out.push((Cursor { line, col }, col + n));
+                        col += n;
+                    }
+                    None => col = next_boundary(text, col),
+                }
+            }
+        }
+        out
     }
 
     pub fn move_left(&mut self) {
@@ -159,6 +309,30 @@ impl TextBuffer {
         self.lines.push(String::new());
         self.cursor = Cursor { line: self.lines.len() - 1, col: 0 };
         self.modified = true;
+    }
+}
+
+/// Bytes of `text` that `want` (lowercase) covers from the start, if it does.
+fn match_len(text: &str, want: &[char]) -> Option<usize> {
+    let mut want = want.iter();
+    for (i, c) in text.char_indices() {
+        for l in c.to_lowercase() {
+            if want.next() != Some(&l) {
+                return None;
+            }
+        }
+        if want.len() == 0 {
+            return Some(i + c.len_utf8());
+        }
+    }
+    None
+}
+
+/// Where the text put in at `at` ends.
+fn advance(at: Cursor, text: &str) -> Cursor {
+    match text.rfind('\n') {
+        None => Cursor { line: at.line, col: at.col + text.len() },
+        Some(i) => Cursor { line: at.line + text.matches('\n').count(), col: text.len() - i - 1 },
     }
 }
 
@@ -330,5 +504,108 @@ mod tests {
         b.append_char('福');
         assert_eq!(b.text(), "a\n福");
         assert!(b.modified);
+    }
+
+    #[test]
+    fn undo_goes_back_a_word_at_a_time() {
+        let mut b = TextBuffer::from_text("");
+        "one two\nthree".chars().for_each(|c| if c == '\n' { b.newline() } else { b.insert_char(c) });
+        for want in ["one two\n", "one two", "one ", ""] {
+            assert!(b.undo());
+            assert_eq!(b.text(), want);
+        }
+        assert!(!b.undo());
+        while b.redo() {}
+        assert_eq!(b.text(), "one two\nthree");
+        assert_eq!(b.cursor(), Cursor { line: 1, col: 5 });
+        b.undo();
+        b.insert_char('x');
+        assert!(!b.redo(), "a new change drops what was undone");
+    }
+
+    #[test]
+    fn replace_all_is_one_step() {
+        let mut b = TextBuffer::from_text("Cat cat\nconCATenate \u{130}x");
+        let found = b.find_all("cat");
+        assert_eq!(found.len(), 3);
+        b.replace_all(&found, "a\u{e9}");
+        assert_eq!(b.text(), "a\u{e9} a\u{e9}\ncona\u{e9}enate \u{130}x");
+        b.undo();
+        assert_eq!(b.text(), "Cat cat\nconCATenate \u{130}x");
+        b.redo();
+        assert_eq!(b.find_all("A\u{c9}").len(), 3);
+        assert_eq!(TextBuffer::from_text("aaaa").find_all("aa").len(), 2);
+        assert!(b.find_all("").is_empty());
+    }
+
+    /// Random editing against a plain string, then all the way back and forth.
+    #[test]
+    fn random_edits_match_a_plain_string_and_undo() {
+        let mut x = 88_172_645_463_325_252u64;
+        let mut next = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 16) as usize % n
+        };
+        for _ in 0..60 {
+            let start = "ab \u{e9}\u{1f600}\n\nlong line here\nend";
+            let mut b = TextBuffer::from_text(start);
+            let mut plain = start.to_string();
+            for _ in 0..200 {
+                let at: usize = b.lines()[..b.cursor().line].iter().map(|l| l.len() + 1).sum::<usize>() + b.cursor().col;
+                match next(9) {
+                    0..=2 => {
+                        let c = ['a', ' ', '\u{4e2d}', 'z'][next(4)];
+                        b.insert_char(c);
+                        plain.insert(at, c);
+                    }
+                    3 => {
+                        b.newline();
+                        plain.insert(at, '\n');
+                    }
+                    4 | 5 => {
+                        b.delete_back();
+                        if at > 0 {
+                            plain.remove(prev_boundary(&plain, at));
+                        }
+                    }
+                    6 => {
+                        b.delete_forward();
+                        if at < plain.len() {
+                            plain.remove(at);
+                        }
+                    }
+                    7 => b.set_cursor(next(6), next(12)),
+                    _ => {
+                        let f = b.find_all("a");
+                        if next(4) == 0 {
+                            b.replace_all(&f, "ba");
+                            plain = plain.replace('a', "ba");
+                        }
+                    }
+                }
+                assert_eq!(b.text(), plain);
+            }
+            while b.undo() {}
+            assert_eq!(b.text(), start);
+            while b.redo() {}
+            assert_eq!(b.text(), plain);
+        }
+    }
+
+    #[test]
+    fn history_is_bounded() {
+        let mut b = TextBuffer::from_text("");
+        for i in 0..5000 {
+            b.insert_char(if i % 2 == 0 { 'a' } else { ' ' });
+        }
+        assert!(b.done.iter().map(Step::size).sum::<usize>() <= MAX_HISTORY);
+        let all = TextBuffer::from_text(&"a".repeat(9000));
+        let mut b = all.clone();
+        let f = b.find_all("a");
+        b.replace_all(&f, "b");
+        while b.undo() {}
+        assert!(b.text() == all.text() || !b.text().contains('a'), "never half undone");
     }
 }

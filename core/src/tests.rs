@@ -369,6 +369,162 @@ fn settings_cycle_and_persist() {
 }
 
 #[test]
+fn word_goal_shows_and_old_settings_still_load() {
+    let mut kv = MemKv::default();
+    lib::Kv::put(&mut kv, lib::SETTINGS, "config", br#"{"version":1,"default_mode":1,"autosave":false,"show_line_numbers":true}"#).unwrap();
+    let mut w = Writer::new(kv);
+    w.set_today(Some("2026-11-20".into()));
+    assert!(!w.config().autosave, "a record without a goal still loads");
+    home_to(&mut w, 3);
+    keys(&mut w, &[Key::Down, Key::Down, Key::Down, Key::Down, Key::Right, F4]);
+    home_to(&mut w, 1);
+    typ(&mut w, "three words here");
+    assert_eq!(w.progress(), Some((3, Some(100))));
+    w.on_key(F4);
+    assert!(w.home_items()[1].1.contains("3 of 100 words"), "{:?}", w.home_items()[1]);
+}
+
+/// F1 and a letter, on the editor.
+fn menu(w: &mut Writer<MemKv>, c: char) {
+    w.on_key(F1);
+    w.on_key(Key::Char(c));
+}
+
+#[test]
+fn menu_letters_are_unique_and_undo_works() {
+    let mut w = w();
+    new_doc(&mut w);
+    typ(&mut w, "one two");
+    menu(&mut w, 'u');
+    assert_eq!(w.buffer().text(), "one ");
+    menu(&mut w, 'r');
+    assert_eq!(w.buffer().text(), "one two");
+    menu(&mut w, 'f');
+    typ(&mut w, "o");
+    w.on_key(Key::Enter);
+    w.on_key(F1);
+    let mut l = w.menu().unwrap().letters();
+    assert_eq!(l.len(), 13);
+    l.sort_unstable();
+    l.dedup();
+    assert_eq!(l.len(), 13);
+    w.on_key(Key::Char('q'));
+    assert!(w.menu().is_some(), "other letters do nothing");
+    w.on_key(Key::Backspace);
+    assert!(w.menu().is_none());
+}
+
+#[test]
+fn find_goes_round_and_replaces() {
+    let mut w = w();
+    new_doc(&mut w);
+    typ(&mut w, "Cat one\ncat two\nconcat");
+    menu(&mut w, 'f');
+    w.on_key(Key::Enter);
+    assert_eq!(w.screen(), ScreenId::Find, "nothing typed yet");
+    typ(&mut w, "cat");
+    assert_eq!(w.find_count(), 3);
+    w.on_key(Key::Enter);
+    assert_eq!(w.screen(), ScreenId::Editor);
+    assert!(w.status().starts_with("1 of 3"), "starts again from the top: {}", w.status());
+    assert_eq!(w.edit_rows()[0].found, Some((0, 3)));
+    menu(&mut w, 'g');
+    menu(&mut w, 'g');
+    assert_eq!(w.edit_rows()[2].found, Some((3, 6)));
+    menu(&mut w, 'g');
+    assert!(w.status().starts_with("1 of 3"));
+    menu(&mut w, 'f');
+    w.on_key(Key::Down);
+    typ(&mut w, "bird");
+    w.on_key(Key::Enter);
+    menu(&mut w, 'e');
+    menu(&mut w, 'e');
+    menu(&mut w, 'e');
+    assert!(w.status().contains("last"));
+    let once = w.buffer().text();
+    assert_eq!(once.matches("bird").count(), 3, "{once}");
+    for _ in 0..3 {
+        menu(&mut w, 'u');
+    }
+    menu(&mut w, 'f');
+    w.on_key(F3);
+    assert_eq!(w.buffer().text(), "bird one\nbird two\nconbird");
+    menu(&mut w, 'u');
+    assert_eq!(w.buffer().text(), "Cat one\ncat two\nconcat");
+}
+
+#[test]
+fn outline_jumps_to_headings() {
+    let mut w = w();
+    w.set_geometry(30, 4);
+    new_doc(&mut w);
+    typ(&mut w, "# A\nx\nx\nx\nx\nx\n## B **b**\n```\n# not\n```\ny\nz\nz");
+    menu(&mut w, 'h');
+    assert_eq!(w.outline(), (vec!["Top", "A", "   B b", "End"], 2));
+    w.on_key(Key::Enter);
+    assert_eq!((w.screen(), w.edit_rows()[0].text.as_str()), (ScreenId::Editor, "## B **b**"));
+    menu(&mut w, 'h');
+    w.on_key(Key::Down);
+    w.on_key(Key::Enter);
+    typ(&mut w, "!");
+    assert!(w.buffer().text().ends_with("z!"));
+}
+
+#[test]
+fn list_shows_how_a_document_begins() {
+    let mut w = w();
+    new_doc(&mut w);
+    typ(&mut w, "# Untitled\n\n- one\n- **two**");
+    keys(&mut w, &[F3, F4]);
+    assert_eq!(w.docs_peek(), Some((6, "\u{2022} one\n\u{2022} two")));
+}
+
+/// Any keys in any order, with a store that fails or is full, never panic,
+/// and what was said to be saved is there.
+#[test]
+fn random_keys_never_panic() {
+    let ks = [
+        Key::Up, Key::Down, Key::Left, Key::Right, Key::Enter, Key::Enter, Key::Backspace, F1, F2, F3, F4, Key::Char('a'),
+        Key::Char('y'), Key::Char('n'), Key::Char('#'), Key::Char(' '), Key::Char('u'), Key::Char('f'), Key::Char('h'),
+        Key::Char('g'), Key::Char('e'), Key::Char('\u{1f600}'), Key::Char('`'), Key::Char('d'),
+    ];
+    let mut x = 0x2545_F491_4F6C_DD1Du64;
+    let mut w = w();
+    for n in 0..8_000usize {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let r = (x >> 20) as usize;
+        match r % 997 {
+            0 => w.kv().fail = r % 4,
+            1 => w.kv().room = Some(r % 3000),
+            2 => w.kv().room = None,
+            3 => w.reload(),
+            4 => w.on_background(),
+            5 => w.set_geometry(r % 50, r % 9),
+            6 => {
+                // Damage a record.
+                let i = r / 997 % w.kv().map.len().max(1);
+                if let Some(v) = w.kv().map.values_mut().nth(i) {
+                    v.truncate(r % (v.len() + 1));
+                }
+            }
+            _ => {}
+        }
+        w.on_key(ks[r / 1000 % ks.len()]);
+        if w.status() == "Saved" && w.screen() == ScreenId::Editor {
+            let (name, text) = (w.doc_name().to_string(), w.buffer().text());
+            w.kv().fail = 0;
+            // "Saved" can also be about the document left for a new, empty one.
+            assert_eq!(lib::load_doc(w.kv(), &name).unwrap().unwrap_or_default(), text);
+        }
+        if n % 5 == 0 {
+            let _ = (w.edit_rows(), w.preview_lines(), w.docs_peek().map(|p| p.0), w.outline().1, w.find_count(), w.progress());
+        }
+    }
+}
+
+#[test]
 fn newer_settings_are_not_overwritten_but_damaged_ones_are() {
     let mut kv = MemKv::default();
     lib::Kv::put(&mut kv, lib::SETTINGS, "config", b"{bad json").unwrap();
